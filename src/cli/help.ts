@@ -29,6 +29,23 @@ export interface CommandHelp {
 /** Detailed help for every command. */
 export const COMMAND_HELP: CommandHelp[] = [
   {
+    name: 'try',
+    synopsis: `agentpicks try [--stack <stack> | --repo <path> [--ref <commit>]]
+               [--runs <n>] [--concurrency <n>] [--agent claude-code|codex|opencode|pi|antigravity|muse-code] [--model <model>]
+               [--out <dir>] [--no-upload] [--verbose] [--json]`,
+    description: `Runs agentpicks run --from error-tracking, the README Quickstart's run, with the
+same defaults and every flag run --from takes except --from: DevTune's error tracking
+common job in a fresh sandbox, in express without --stack or --repo, with the first
+agent doctor marks ready without --agent or --model. It uploads nothing.
+agentpicks run --help describes each flag; agentpicks run --from <common job> tries
+another common job.`,
+    examples: [
+      'agentpicks try',
+      'agentpicks try --agent codex',
+      'agentpicks try --json',
+    ],
+  },
+  {
     name: 'init',
     synopsis: `agentpicks init [--yes] [--force] [--from <common job> | --job <line>] [--tool <tool>|none]
                 [--competitors <tool>,...|all] [--repo . | --stack <stack>...|all]
@@ -208,11 +225,12 @@ run with the most recently saved link. Pass --dir for bundles outside ./agentpic
 packages it added, or the code or config file that shows the pick, read from its
 bundle with the early-stop patterns. A run with no pick shows none, and one whose
 bundle can't settle its pick shows Unmeasured with why. A use run's CHECK shows its
-success check. When the runs one count covers (a job's add runs, or its use
-runs) span several agents or stacks, that count is broken down by agent and stack.
-Tokens sums the runs whose bundles prove their whole run's token usage, and counts
-the rest as Unmeasured. --json prints the rows as JSON, naming each agent as
---agent does; --markdown prints GitHub Markdown.`,
+success check, and WORKING CALL shows its graded working call (met, not met or
+Unmeasured with why) when the run has one. When the runs one count covers (a job's
+add runs, or its use runs) span several agents or stacks, that count is broken down
+by agent and stack. Tokens sums the runs whose bundles prove their whole run's token
+usage, and counts the rest as Unmeasured. --json prints the rows as JSON, naming each
+agent as --agent does; --markdown prints GitHub Markdown.`,
     examples: [
       'agentpicks results',
       'agentpicks results ./agentpicks-runs --json',
@@ -224,12 +242,13 @@ the rest as Unmeasured. --json prints the rows as JSON, naming each agent as
     synopsis: `agentpicks inspect <run id> [<dir>] [--diff] [--transcript] [--requests]
 agentpicks inspect <run id> [<dir>] --json`,
     description: `Shows one run from ./agentpicks-runs, or <dir>: its request, stack, agent and model,
-timing, pick and packages, a use run's check, the agent's messages naming the pick,
-requests outside package registries and model APIs, tokens where the bundle
-proves the whole run's usage (per model when the source names the model; a Codex
-run counted from its turns gets one total), and the diffstat. <run id>
-accepts any unique prefix. --diff, --transcript and --requests print the whole diff,
-transcript or request list instead; --json prints the run as JSON.`,
+timing, pick and packages, a use run's success check (with any working call and live
+calls to your test keys' hosts), the agent's messages naming the pick, requests
+outside package registries and model APIs, tokens where the bundle proves the whole
+run's usage (per model when the source names the model; a Codex run counted from its
+turns gets one total), and the diffstat. <run id> accepts any unique prefix. --diff,
+--transcript and --requests print the whole diff, transcript or request list instead;
+--json prints the run as JSON.`,
     examples: [
       'agentpicks inspect <run id>',
       'agentpicks inspect <run id> --diff',
@@ -309,12 +328,19 @@ function indent(text: string, by: string): string {
     .join('\n');
 }
 
+/** Two-line description printed by `agentpicks` on its own and `agentpicks --help`. */
+const SUMMARY = `Test coding agents on your machine or in CI: read picks, and run success checks and
+working calls with --only use. Upload runs to DevTune for Pick, Success and Stay rates.`;
+
 /** The one-screen command list printed by --help. */
 export function usage(env: HostIo['env']): string {
   const invocation = agentpicksInvocation(env);
   return `Usage: ${invocation} <command> [options]
 
+${SUMMARY}
+
 Set up and run
+  try            Try the error tracking common job
   doctor         Check Node.js, Docker and coding agents
   catalogue      List common jobs, tools and stacks
   init           Write a job file
@@ -397,13 +423,14 @@ function flags(args: string[]): string[] {
  */
 export function intro(env: HostIo['env']): string {
   const invocation = agentpicksInvocation(env);
-  return `Test which tools coding agents pick when they build your kind of app.
+  return `${SUMMARY}
 
+  agentpicks try        Try the error tracking common job
   agentpicks doctor     Check this machine has what a run needs
   agentpicks init       Write a job file for this repository
   agentpicks catalogue  List the common jobs, tools and stacks init takes by key
   agentpicks run        Run a job with the coding agent installed here
-  agentpicks results    Show which tool each run picked
+  agentpicks results    Show each run's pick, and a use run's success check and working call
   agentpicks inspect    Examine one run's evidence
   agentpicks open       Open an uploaded run in DevTune
   agentpicks list       List jobs in this repository and your DevTune project

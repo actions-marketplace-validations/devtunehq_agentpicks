@@ -1,8 +1,10 @@
 /**
- * ABOUTME: Covers the published sandbox image's build context: its runtimes step is setup.sh's install with no
- * agent, plus a checksum-pinned mitmproxy for the context's own architecture, under one fixed command; its recipe
- * hash is stable and moves with any file.
+ * ABOUTME: Covers the published sandbox image's build context: its stages run setup.sh's install with no agent, once
+ * each and in order, plus a checksum-pinned mitmproxy for the context's own architecture, each in a layer of its own
+ * under errexit; it ships the files the single-step build left; a changed setup.sh stops the split rather than cutting
+ * it wrong; and its recipe hash is stable and moves with any file.
  */
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,11 +17,13 @@ import { agentImageInstallScript, SETUP_SH } from '../assets/static-scripts';
 import { CATEGORY_EARLY_STOP } from '../catalogue/early-stop.generated';
 import { findEnvironment } from '../catalogue/environments';
 import {
+  installStages,
   MITMPROXY_VERSION,
   recipeHash,
   SANDBOX_IMAGE_INSTALL_SH,
-  SANDBOX_IMAGE_RUN,
+  SANDBOX_IMAGE_STAGES,
   sandboxImageContext,
+  STAGE_PRELUDE,
   writeSandboxImageContext,
 } from './context';
 
@@ -33,9 +37,14 @@ function file(
   return context.files.find((f) => f.path === path)!.content;
 }
 
+const stage = (
+  context: ReturnType<typeof sandboxImageContext>,
+  name: (typeof SANDBOX_IMAGE_STAGES)[number],
+) => file(context, `stages/${name}.sh`);
+
 describe('the sandbox image context', () => {
   it.each(ARCHITECTURES)(
-    '%s: the base, then one runtimes step under the fixed command',
+    '%s: the base, then each stage in its own layer, least often changed first, the tools lock copied just before the tools',
     (architecture) => {
       const dockerfile = file(
         sandboxImageContext(BASE, architecture),
@@ -43,24 +52,50 @@ describe('the sandbox image context', () => {
       );
       expect(dockerfile.startsWith(BASE.trimEnd())).toBe(true);
       expect(dockerfile.slice(BASE.trimEnd().length)).toBe(
-        `\n\nCOPY root/ /\nRUN ["bash", "-lc", "${SANDBOX_IMAGE_RUN}"]\n`,
-      );
-      expect(SANDBOX_IMAGE_RUN).toBe(
-        'bash /opt/agent-picks/install-runtimes.sh && rm -rf ~/.npm',
+        `
+
+COPY stages/trust.sh /tmp/agentpicks-image/
+RUN ["bash", "-lc", "bash /tmp/agentpicks-image/trust.sh && rm -rf /tmp/agentpicks-image"]
+COPY stages/node.sh /tmp/agentpicks-image/
+RUN ["bash", "-lc", "bash /tmp/agentpicks-image/node.sh && rm -rf /tmp/agentpicks-image"]
+COPY stages/python.sh /tmp/agentpicks-image/
+RUN ["bash", "-lc", "bash /tmp/agentpicks-image/python.sh && rm -rf /tmp/agentpicks-image"]
+COPY stages/mitmproxy.sh /tmp/agentpicks-image/
+RUN ["bash", "-lc", "bash /tmp/agentpicks-image/mitmproxy.sh && rm -rf /tmp/agentpicks-image"]
+COPY root/opt/agent-picks/agent-tools.tsv root/opt/agent-picks/install-runtimes.sh /opt/agent-picks/
+COPY stages/tools.sh /tmp/agentpicks-image/
+RUN ["bash", "-lc", "bash /tmp/agentpicks-image/tools.sh && rm -rf /tmp/agentpicks-image ~/.npm"]
+`,
       );
     },
   );
 
   it.each(ARCHITECTURES)(
-    "%s: the runtimes step is setup.sh's trust store and install steps with no agent, and the tools lock a run uploads",
+    "%s: the stages run setup.sh's trust store and install steps with no agent once each, in order, and the image keeps the install script and tools lock the single-step build left",
     (architecture) => {
       const context = sandboxImageContext(BASE, architecture);
-      const install = file(context, `root${SANDBOX_IMAGE_INSTALL_SH}`);
+      const install = forArchitecture(
+        agentImageInstallScript(SETUP_SH),
+        architecture,
+      );
+      const { fetch } = installStages(install);
+      const body = (name: (typeof SANDBOX_IMAGE_STAGES)[number]) => {
+        const text = stage(context, name);
+        if (name === 'trust') return text;
+        const prelude = `${STAGE_PRELUDE}${name === 'node' ? '' : fetch}`;
+        expect(text.startsWith(prelude)).toBe(true);
+        return text.slice(prelude.length);
+      };
       expect(
-        install.startsWith(
-          forArchitecture(agentImageInstallScript(SETUP_SH), architecture),
-        ),
-      ).toBe(true);
+        body('trust') + body('node') + body('python') + body('tools'),
+      ).toBe(install);
+      const mitmproxy = body('mitmproxy');
+      expect(mitmproxy).toMatch(
+        /^fetch "https:\/\/downloads\.mitmproxy\.org\//,
+      );
+      expect(file(context, `root${SANDBOX_IMAGE_INSTALL_SH}`)).toBe(
+        install + mitmproxy,
+      );
       expect(file(context, 'root/opt/agent-picks/agent-tools.tsv')).toBe(
         buildSandboxAssets(
           findEnvironment('nextjs')!,
@@ -73,30 +108,75 @@ describe('the sandbox image context', () => {
         'Dockerfile',
         'root/opt/agent-picks/agent-tools.tsv',
         'root/opt/agent-picks/install-runtimes.sh',
+        'stages/mitmproxy.sh',
+        'stages/node.sh',
+        'stages/python.sh',
+        'stages/tools.sh',
+        'stages/trust.sh',
       ]);
     },
   );
+
+  it.each(ARCHITECTURES)(
+    '%s: every stage stops at its first failing command, and defines fetch before it downloads',
+    (architecture) => {
+      const context = sandboxImageContext(BASE, architecture);
+      for (const name of SANDBOX_IMAGE_STAGES) {
+        const text = stage(context, name);
+        // The stage's own shell options, then a failed download or checksum (alone and piped) and an install after it.
+        const options = text
+          .split('\n')
+          .filter((line) => line.startsWith('set -'))
+          .join('\n');
+        for (const failing of ['false', 'false | cat']) {
+          const run = spawnSync(
+            'bash',
+            ['-c', `${options}\n${failing}\necho installed`],
+            { encoding: 'utf8' },
+          );
+          expect(run.status).not.toBe(0);
+          expect(run.stdout).not.toContain('installed');
+        }
+        const download = text.indexOf('\nfetch "');
+        if (download >= 0)
+          expect(text.slice(0, download)).toContain('\nfetch() {\n');
+      }
+    },
+  );
+
+  it('refuses to split an install script whose cut points moved, rather than cutting it wrong', () => {
+    const install = agentImageInstallScript(SETUP_SH);
+    for (const changed of [
+      install.replace('# python-build-standalone', '# cpython'),
+      install.replace('t0=$(date +%s)\n', ''),
+      `${install}t0=$(date +%s)\n`,
+      install.replace(
+        '\n. /etc/profile.d/zz-agent-picks-runtimes.sh\n',
+        '\nsource /etc/profile.d/zz-agent-picks-runtimes.sh\n',
+      ),
+      install.replace('fetch() {', 'download() {'),
+    ])
+      expect(() => installStages(changed)).toThrow(
+        "the sandbox image's install script",
+      );
+  });
 
   it('pins mitmproxy for each architecture, at the version setup.sh downloads, with no CA', () => {
     expect(SETUP_SH).toContain(
       `https://downloads.mitmproxy.org/${MITMPROXY_VERSION}/mitmproxy-${MITMPROXY_VERSION}-linux-x86_64.tar.gz`,
     );
-    const x86 = file(
-      sandboxImageContext(BASE, 'x86_64'),
-      `root${SANDBOX_IMAGE_INSTALL_SH}`,
-    );
-    const arm = file(
-      sandboxImageContext(BASE, 'aarch64'),
-      `root${SANDBOX_IMAGE_INSTALL_SH}`,
-    );
+    const x86 = stage(sandboxImageContext(BASE, 'x86_64'), 'mitmproxy');
+    const arm = stage(sandboxImageContext(BASE, 'aarch64'), 'mitmproxy');
     expect(x86).toContain(
       `mitmproxy-${MITMPROXY_VERSION}-linux-x86_64.tar.gz" /tmp/mitmproxy.tgz \\\n  2e95286b618fa6fd33e5e62a78c2e5112571d85f42ec2bac29b97ee242bdb5c5\n`,
     );
     expect(arm).toContain(
       `mitmproxy-${MITMPROXY_VERSION}-linux-aarch64.tar.gz" /tmp/mitmproxy.tgz \\\n  b358643a6c4f4b39e33d985350f660b724fece95687d7daa899ef0c4e211f681\n`,
     );
-    // No x86_64 download is left in the aarch64 script: Node, Python and mitmproxy are all swapped.
-    expect(arm).not.toMatch(/x86_64|linux-x64/);
+    // No x86_64 download is left in any aarch64 stage: Node, Python and mitmproxy are all swapped.
+    const aarch64 = sandboxImageContext(BASE, 'aarch64');
+    for (const name of SANDBOX_IMAGE_STAGES)
+      expect(stage(aarch64, name)).not.toMatch(/x86_64|linux-x64/);
     for (const script of [x86, arm]) {
       expect(script).toContain('tar -xzf /tmp/mitmproxy.tgz -C $S/bin\n');
       expect(script).not.toContain('mitmproxy-ca');

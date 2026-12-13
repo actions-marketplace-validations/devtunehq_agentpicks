@@ -45,7 +45,12 @@ import { fileRepo } from '../setup/resolve';
 import type { SetupFile } from '../setup/schema';
 import type { DevtuneTarget } from './devtune-login';
 import { saveDevtuneSetup, type DevtuneSetup } from './devtune-setups';
-import { parseArgsError, UploadError, UsageError } from './errors';
+import {
+  parseArgsError,
+  refuseRenamedFlag,
+  UploadError,
+  UsageError,
+} from './errors';
 import type { HostIo } from './host';
 import { detectStacks } from './init-detect';
 import type { Menu } from './init-menu';
@@ -180,6 +185,7 @@ function pushedSetup(
 }
 
 function parse(argv: string[], env: HostIo['env']) {
+  refuseRenamedFlag(argv, 'push');
   try {
     return parseArgs({
       args: argv,

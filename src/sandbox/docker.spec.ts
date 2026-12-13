@@ -144,8 +144,26 @@ async function sandbox(options: DockerSandboxProviderOptions = {}) {
   return box;
 }
 
-describe('DockerSandboxProvider.create', () => {
-  it('starts a labelled, size-capped container from the pinned image that sleeps until the time limit', async () => {
+describe('DockerSandboxProvider', () => {
+  const LISTING: Fixture = {
+    match: ['ps'],
+    stdout: [
+      `expired1 ${NOW_SEC - 60}`,
+      `due ${NOW_SEC}`,
+      `live ${NOW_SEC + 60}`,
+      'unlabelled ',
+    ].join('\n'),
+  };
+
+  function listingAndRemoval() {
+    const all = calls();
+    return [
+      all.find((c) => c.argv[0] === 'ps')!.argv,
+      all.find((c) => c.argv[0] === 'rm')?.argv,
+    ];
+  }
+
+  it('creates labelled size-capped container, reaps expired sandboxes/networks, and rejects non-running get()', async () => {
     vi.useFakeTimers({ toFake: ['Date'], now: NOW_SEC * 1000 });
     fixtures([
       { match: ['version'], stdout: '28.1.1\n' },
@@ -156,9 +174,7 @@ describe('DockerSandboxProvider.create', () => {
     const box = await provider().create({ timeoutMin: 40 });
     expect(box.id).toBe(ID);
     const argv = calls().map((c) => c.argv);
-    const create = argv.find(
-      (args) => args[0] === 'network' && args[1] === 'create',
-    )!;
+    const create = argv.find((a) => a[0] === 'network' && a[1] === 'create')!;
     const name = create.at(-1);
     expect(create).toEqual([
       'network',
@@ -171,7 +187,7 @@ describe('DockerSandboxProvider.create', () => {
       `dev.devtune.agentpicks.expires=${NOW_SEC + 2400}`,
       expect.stringMatching(/^agentpicks-[0-9a-f-]{36}$/),
     ]);
-    const run = argv.find((args) => args[0] === 'run')!;
+    const run = argv.find((a) => a[0] === 'run')!;
     expect(argv.indexOf(run)).toBeGreaterThan(argv.indexOf(create));
     expect(run).toEqual([
       'run',
@@ -205,33 +221,8 @@ describe('DockerSandboxProvider.create', () => {
       'sleep',
       '2400',
     ]);
-  });
-});
 
-describe('expired sandboxes', () => {
-  const LISTING: Fixture = {
-    match: ['ps'],
-    stdout: [
-      `expired1 ${NOW_SEC - 60}`,
-      `due ${NOW_SEC}`,
-      `live ${NOW_SEC + 60}`,
-      'unlabelled ',
-    ].join('\n'),
-  };
-
-  beforeEach(() => {
-    vi.useFakeTimers({ toFake: ['Date'], now: NOW_SEC * 1000 });
-  });
-
-  function listingAndRemoval() {
-    const all = calls();
-    return [
-      all.find((c) => c.argv[0] === 'ps')!.argv,
-      all.find((c) => c.argv[0] === 'rm')?.argv,
-    ];
-  }
-
-  it('are removed when a sandbox is created, and live ones are kept', async () => {
+    writeFileSync(join(dir, 'calls.jsonl'), '');
     fixtures([
       { match: ['version'], stdout: '28.1.1\n' },
       AMD64,
@@ -251,9 +242,8 @@ describe('expired sandboxes', () => {
       ],
       ['rm', '--force', 'expired1', 'due'],
     ]);
-  });
 
-  it('are removed when a sandbox is reattached, so an expired one reattaches as null', async () => {
+    writeFileSync(join(dir, 'calls.jsonl'), '');
     fixtures([
       LISTING,
       {
@@ -269,9 +259,8 @@ describe('expired sandboxes', () => {
       'expired1',
       'due',
     ]);
-  });
 
-  it('tolerate another runner removing them first', async () => {
+    writeFileSync(join(dir, 'calls.jsonl'), '');
     fixtures([
       LISTING,
       {
@@ -282,9 +271,8 @@ describe('expired sandboxes', () => {
       { match: ['inspect'], stdout: 'running sandbox\n' },
     ]);
     expect((await provider().get(ID))?.id).toBe(ID);
-  });
 
-  it('removes expired orphan networks, tolerates active and already removed ones, and leaves fresh ones alone', async () => {
+    writeFileSync(join(dir, 'calls.jsonl'), '');
     fixtures([
       {
         match: ['network', 'ls'],
@@ -309,39 +297,36 @@ describe('expired sandboxes', () => {
       { match: ['inspect'], stdout: 'running sandbox\n' },
     ]);
     expect((await provider().get(ID))?.id).toBe(ID);
-    const argv = calls().map((c) => c.argv);
-    expect(
-      argv.find((args) => args[0] === 'network' && args[1] === 'ls'),
-    ).toContain('label=dev.devtune.agentpicks=network');
-    expect(
-      argv.filter((args) => args[0] === 'network' && args[1] === 'rm'),
-    ).toEqual([
+    const netArgv = calls().map((c) => c.argv);
+    expect(netArgv.find((a) => a[0] === 'network' && a[1] === 'ls')).toContain(
+      'label=dev.devtune.agentpicks=network',
+    );
+    expect(netArgv.filter((a) => a[0] === 'network' && a[1] === 'rm')).toEqual([
       ['network', 'rm', 'orphan'],
       ['network', 'rm', 'attached'],
       ['network', 'rm', 'gone'],
     ]);
-  });
-});
 
-describe('DockerSandboxProvider.get', () => {
-  it.each([
-    ['stopped', { stdout: 'exited sandbox\n' }],
-    ['not ours', { stdout: 'running <no value>\n' }],
-    ['removed', { exitCode: 1, stderr: `Error: No such container: ${ID}\n` }],
-  ])('returns null for a container that is %s', async (_state, reply) => {
-    fixtures([{ match: ['inspect'], ...reply }]);
-    expect(await provider().get(ID)).toBeNull();
+    for (const reply of [
+      { stdout: 'exited sandbox\n' },
+      { stdout: 'running <no value>\n' },
+      { exitCode: 1, stderr: `Error: No such container: ${ID}\n` },
+    ]) {
+      fixtures([{ match: ['inspect'], ...reply }]);
+      expect(await provider().get(ID)).toBeNull();
+    }
   });
-});
 
-describe('DockerSandbox', () => {
-  it('runs commands as root through bash -lc, forwarding env by name', async () => {
+  it('execs with forwarded env, passes hostile commands verbatim, writes files via stdin, and destroys idempotently', async () => {
     const box = await sandbox();
     fixtures([{ match: ['exec'], stdout: 'hi\n', stderr: 'warn' }]);
-    const r = await box.exec('echo hi', { env: { API_KEY: 's3cret' } });
-    expect(r).toEqual({ exitCode: 0, stdout: 'hi\n', stderr: 'warn' });
-    const [call] = calls();
-    expect(call!.argv).toEqual([
+    expect(await box.exec('echo hi', { env: { API_KEY: 's3cret' } })).toEqual({
+      exitCode: 0,
+      stdout: 'hi\n',
+      stderr: 'warn',
+    });
+    const [execCall] = calls();
+    expect(execCall!.argv).toEqual([
       'exec',
       '--user',
       'root',
@@ -352,28 +337,23 @@ describe('DockerSandbox', () => {
       '-lc',
       'echo hi',
     ]);
-    expect(call!.env).toEqual({ API_KEY: 's3cret' });
-    expect(call!.argv.join(' ')).not.toContain('s3cret');
-  });
+    expect(execCall!.env).toEqual({ API_KEY: 's3cret' });
+    expect(execCall!.argv.join(' ')).not.toContain('s3cret');
 
-  it('passes a hostile command to the container verbatim', async () => {
-    const box = await sandbox();
+    writeFileSync(join(dir, 'calls.jsonl'), '');
     const hostile = `echo "it's $(id -u)" \`whoami\`; rm -rf "$HOME"\nprintf '%s\\n' $PATH`;
     fixtures([{ match: ['exec'] }]);
     await box.exec(hostile);
     await box.spawn(hostile, { timeoutSec: 5 });
-    const [exec, spawn] = calls();
-    expect(exec!.argv.at(-1)).toBe(hostile);
-    expect(spawn!.argv.at(-1)).toBe(hostile);
-  });
+    const [hExec, hSpawn] = calls();
+    expect(hExec!.argv.at(-1)).toBe(hostile);
+    expect(hSpawn!.argv.at(-1)).toBe(hostile);
 
-  it('writes files through stdin, creating parent directories, with the path as an argument', async () => {
-    const box = await sandbox();
-    fixtures([{ match: ['exec'] }]);
+    writeFileSync(join(dir, 'calls.jsonl'), '');
     const path = "/opt/agent-picks/a dir/$(touch pwned)'.txt";
     await box.writeFile(path, 'line one\nit\'s "quoted"\n');
-    const [call] = calls();
-    expect(call!.argv).toEqual([
+    const [wCall] = calls();
+    expect(wCall!.argv).toEqual([
       'exec',
       '--interactive',
       '--user',
@@ -385,11 +365,9 @@ describe('DockerSandbox', () => {
       'bash',
       path,
     ]);
-    expect(call!.stdin).toBe('line one\nit\'s "quoted"\n');
-  });
+    expect(wCall!.stdin).toBe('line one\nit\'s "quoted"\n');
 
-  it('destroys with docker rm --force, and destroying a removed container does not throw', async () => {
-    const box = await sandbox();
+    writeFileSync(join(dir, 'calls.jsonl'), '');
     fixtures([{ match: ['rm'] }]);
     await box.destroy();
     expect(calls()[0]!.argv).toEqual(['rm', '--force', ID]);

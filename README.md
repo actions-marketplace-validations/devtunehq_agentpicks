@@ -1,6 +1,6 @@
 # @devtune/agentpicks
 
-Test which tools the coding agents on your machine pick when they build your kind of app. `agentpicks run` gives an agent a real request (add error tracking, choose a database) in a starter app or your own repository, inside a fresh Docker container, and writes what it did to a bundle on disk: its transcript, its code changes, every URL it fetched and every package it installed. `agentpicks results` reads which tool each run picked. Runs on your machine need no DevTune account. Apache-2.0.
+Run Agent Picks jobs on your machine or in CI with the coding agents you already have. `agentpicks run` gives an agent a request (add error tracking, choose a database) in a starter app or your own repository, inside a fresh Docker container, and writes what it did to a bundle on disk: its transcript, its code changes, every URL it fetched, every package it installed, and any success check and live API calls. With `--only use`, it asks a job file's `use` request naming your tool and runs its success check (with optional test keys and a working call). Locally, `agentpicks results` reads each run's pick, success check and working call with no DevTune account; upload runs to DevTune to measure Pick, Success and Stay rates across runs. Apache-2.0.
 
 The full guide is [Run tests on your machine](https://docs.devtune.ai/agent-picks/run-on-your-machine).
 
@@ -22,9 +22,18 @@ npx @devtune/agentpicks results
 npx @devtune/agentpicks inspect RUN_ID
 ```
 
-1. `doctor` checks Node.js, Docker and its free disk, and each agent. Run it until the agent you want to test reads `ready to run`: the Antigravity CLI needs `GEMINI_API_KEY`, and OpenCode and Pi need a model set in their own config. See [Choosing the agent and model](https://docs.devtune.ai/agent-picks/cli-runs#choosing-the-agent-and-model). When no check fails and it measured Docker's disk, it ends with a `Next:` line holding the `run` command for the first agent ready to run.
-2. `run --from` tries DevTune's error tracking common job with one agent, in a fresh container, and keeps the bundle on this machine in `./agentpicks-runs`. Without `--stack`, it uses the Express starter app; without `--agent` or `--model`, the first agent `doctor` marks `ready to run`. It prints which; pass `--agent` to test another. The run's `Pick:` line shows the tool the agent picked, and its `Bundle:` line where the bundle is. A `--from` run uploads nothing, signed in or out; `upload` sends its bundle later as the common job, outside any job's History.
-3. `results` shows which tool each run picked.
+1. `doctor` checks Node.js, Docker and its free disk, and each agent. Run it until the agent you want to test reads `ready to run`: the Antigravity CLI needs `GEMINI_API_KEY`, and OpenCode and Pi need a model set in their own config. See [Choosing the agent and model](https://docs.devtune.ai/agent-picks/cli-runs#choosing-the-agent-and-model). When no check fails and it measured Docker's disk, it ends with a `Next:` line holding the `run` command to try next.
+2. `run --from` tries DevTune's error tracking common job with one agent, in a fresh container, and keeps the bundle on this machine in `./agentpicks-runs`. Without `--stack`, it uses the Express starter app (or the common job's first stack where Express isn't one); without `--agent` or `--model`, the first agent `doctor` marks `ready to run`. The first run pulls the sandbox image from `ghcr.io` and caches the agent image once per version. Each run ends with its pick, tokens and bundle path:
+
+   ```text
+     Finished in 95 s. Agent exited 0.
+     Pick: sentry (@sentry/node)
+     Tokens: 162,693 input (148,120 cache read, 14,551 cache write), 4,187 output
+     Bundle: /home/you/app/agentpicks-runs/370e12d7-c4b6-46ca-8023-c0ef7b102a77 (125.4 KB, 22 files, 7 redactions)
+   ```
+
+   `try` runs the same command, with every flag `run --from` takes except `--from`. A `--from` run uploads nothing, signed in or out; `upload` sends its bundle later as the common job, outside any job's History.
+3. `results` shows which tool each run picked, plus each `use` run's success check and working call.
 4. `inspect` shows one run. Replace `RUN_ID` with the start of an id from the `RUN` column of `results`.
 
 To test every agent ready here, with a job file you can commit, run `init`, then run the job it writes:
@@ -36,7 +45,25 @@ npx @devtune/agentpicks run error-tracking
 
 `init` writes `agentpicks/error-tracking.yaml`, holding the common job's line, requests and tools: test error tracking in a Next.js starter app with each agent ready here. Run `init` with no flags to answer its questions instead.
 
-To have DevTune analyse the runs (what the agent said it picked, pick rates, loss reasons and the Actions that follow), run `npx @devtune/agentpicks login`, then `npx @devtune/agentpicks upload ./agentpicks-runs`. See [Without a DevTune account](https://docs.devtune.ai/agent-picks/run-on-your-machine#without-a-devtune-account).
+To ask agents to use your tool and run its success check locally (upload the runs to DevTune for Success and Stay rates), include `--tool` (so `init` drafts `requests.use`, and optionally `--check` or answer the check prompt interactively) with a new `--name`, then run with `--only use`:
+
+```sh
+npx @devtune/agentpicks init --from error-tracking --tool <tool> --stack nextjs --name error-tracking-use --yes
+npx @devtune/agentpicks run error-tracking-use --only use
+```
+
+See [Use your tool and success checks](https://docs.devtune.ai/agent-picks/use-your-tool) and [Use your tool on your machine](https://docs.devtune.ai/agent-picks/cli-runs#use-your-tool) for success checks, test keys and working calls.
+
+To have DevTune analyse those runs (what the agent said it picked, Pick, Success and Stay rates, loss reasons and the Actions that follow), sign in, push each job file you ran so its runs file under its DevTune job (pass `--new` to save a second job file from the same common job as its own DevTune job), then upload the bundles:
+
+```sh
+npx @devtune/agentpicks login
+npx @devtune/agentpicks push error-tracking
+npx @devtune/agentpicks push error-tracking-use --new
+npx @devtune/agentpicks upload ./agentpicks-runs
+```
+
+See [Without a DevTune account](https://docs.devtune.ai/agent-picks/run-on-your-machine#without-a-devtune-account) and [Push](https://docs.devtune.ai/agent-picks/cli-jobs#push).
 
 ## Commands
 
@@ -44,12 +71,13 @@ The commands below are written as `agentpicks`, as `npm install -g @devtune/agen
 
 | Command | What it does | Docs |
 |---|---|---|
+| `try` | Try the error tracking common job | [Try a common job](https://docs.devtune.ai/agent-picks/cli-runs#try-a-common-job) |
 | `doctor` | Check Node.js, Docker and coding agents | [Requirements](https://docs.devtune.ai/agent-picks/run-on-your-machine#requirements) |
-| `catalogue` | List common jobs, tools and stacks | [Write a job](https://docs.devtune.ai/agent-picks/cli-setups#write-a-job) |
-| `init` | Write a job file | [Write a job](https://docs.devtune.ai/agent-picks/cli-setups#write-a-job) |
-| `list` | List local and DevTune jobs | [Link a job](https://docs.devtune.ai/agent-picks/cli-setups#link-a-job-to-devtune) |
-| `validate` | Check job files | [Write a job](https://docs.devtune.ai/agent-picks/cli-setups#write-a-job) |
-| `schema` | Print the job file JSON Schema | [Write a job](https://docs.devtune.ai/agent-picks/cli-setups#write-a-job) |
+| `catalogue` | List common jobs, tools and stacks | [Write a job](https://docs.devtune.ai/agent-picks/cli-jobs#write-a-job) |
+| `init` | Write a job file | [Write a job](https://docs.devtune.ai/agent-picks/cli-jobs#write-a-job) |
+| `list` | List local and DevTune jobs | [Link a job](https://docs.devtune.ai/agent-picks/cli-jobs#link-a-job-to-devtune) |
+| `validate` | Check job files | [Write a job](https://docs.devtune.ai/agent-picks/cli-jobs#write-a-job) |
+| `schema` | Print the job file JSON Schema | [Write a job](https://docs.devtune.ai/agent-picks/cli-jobs#write-a-job) |
 | `agent-install` | Print how to install an agent at its locked version | [Install the agent](https://docs.devtune.ai/agent-picks/github-action#install-the-agent) |
 | `run` | Run a job, or try a common job | [Run a test](https://docs.devtune.ai/agent-picks/cli-runs#run-a-test) |
 | `results` | Compare runs | [Read the results](https://docs.devtune.ai/agent-picks/cli-results#read-the-results) |
@@ -59,13 +87,13 @@ The commands below are written as `agentpicks`, as `npm install -g @devtune/agen
 | `login` | Sign in to DevTune | [Sign in](https://docs.devtune.ai/agent-picks/cli-uploads#sign-in-to-devtune) |
 | `whoami` | Show the active DevTune project and sign-in | [Sign in](https://docs.devtune.ai/agent-picks/cli-uploads#sign-in-to-devtune) |
 | `logout` | Remove the saved sign-in | [Sign in](https://docs.devtune.ai/agent-picks/cli-uploads#sign-in-to-devtune) |
-| `pull` | Download DevTune jobs | [Pull](https://docs.devtune.ai/agent-picks/cli-setups#pull) |
-| `push` | Save job files to DevTune | [Push](https://docs.devtune.ai/agent-picks/cli-setups#push) |
+| `pull` | Download DevTune jobs | [Pull](https://docs.devtune.ai/agent-picks/cli-jobs#pull) |
+| `push` | Save job files to DevTune | [Push](https://docs.devtune.ai/agent-picks/cli-jobs#push) |
 | `cleanup` | Remove Agent Picks Docker resources | [Clean up](https://docs.devtune.ai/agent-picks/cli-runs#clean-up) |
 
 ## Docs
 
-- [Job files](https://docs.devtune.ai/agent-picks/cli-setups): write a job, its fields, and linking it to DevTune.
+- [Job files](https://docs.devtune.ai/agent-picks/cli-jobs): write a job, its fields, and linking it to DevTune.
 - [Runs on your machine](https://docs.devtune.ai/agent-picks/cli-runs): run flags, what a run prints, stacks, your repository, the agent and model, credentials and clean up.
 - [Use your tool and success checks](https://docs.devtune.ai/agent-picks/use-your-tool): ask agents to use your tool and check the integration works.
 - [Bundles and results](https://docs.devtune.ai/agent-picks/cli-results): the bundle, redaction, results, token counts and inspect.
@@ -91,7 +119,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: devtunehq/agentpicks@v0.16.0
+      - uses: devtunehq/agentpicks@v0.17.0
         with:
           job: agentpicks/error-tracking.yaml
           agent: claude-code
@@ -101,11 +129,11 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
 
-Pin a release tag: the action runs the `@devtune/agentpicks` version in its ref's `package.json`. `install-agent: true` installs `agent` at the version this release locks. In another CI system, install the agent, set `DEVTUNE_API_KEY` and the agent's key, then run `npx --yes @devtune/agentpicks@0.16.0 run error-tracking --agent claude-code` with `AGENTPICKS_REQUIRE_UPLOAD=1`; see [Other CI systems](https://docs.devtune.ai/agent-picks/github-action#other-ci-systems). See [Run tests in GitHub Actions](https://docs.devtune.ai/agent-picks/github-action) for every input, the key's scopes and the agent's credentials.
+Pin a release tag: the action runs the `@devtune/agentpicks` version in its ref's `package.json`. `install-agent: true` installs `agent` (or, without `agent`, each agent the job file's `agents:` lists) at the version this release locks. Add `only: use` to the step (and any test keys under `env:`) to test your job file's Use your tool request and success check in CI; see [Test Success and Stay](https://docs.devtune.ai/agent-picks/github-action#test-success-and-stay). In another CI system, install the agent, set `DEVTUNE_API_KEY` and the agent's key, then run `npx --yes @devtune/agentpicks@0.17.0 run error-tracking --agent claude-code` with `AGENTPICKS_REQUIRE_UPLOAD=1`; see [Other CI systems](https://docs.devtune.ai/agent-picks/github-action#other-ci-systems). See [Run tests in GitHub Actions](https://docs.devtune.ai/agent-picks/github-action) for every input, the key's scopes and the agent's credentials.
 
 ## The bundle
 
-Each completed run writes `<out>/<run id>/`: `manifest.json` (the run's context), `redactions.json` (what redaction removed) and `artifacts/`, already redacted: the agent's transcript and code changes, every request it made through the logging proxy, and the app's manifests before and after. See [Bundles and results](https://docs.devtune.ai/agent-picks/cli-results#the-bundle).
+Each completed run writes `<out>/<run id>/`: `manifest.json` (the run's context, plus any success check, working call and live calls), `redactions.json` (what redaction removed) and `artifacts/`, already redacted: the agent's transcript and code changes, every request it made through the logging proxy, and the app's manifests before and after. See [Bundles and results](https://docs.devtune.ai/agent-picks/cli-results#the-bundle).
 
 ## Licence
 

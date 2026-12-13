@@ -1,9 +1,8 @@
 /**
- * ABOUTME: The host-side filter of the agent's tree against archives the host's tar writes in each format Docker's
- * copy can use (ustar, PAX and GNU, long names included): ignored files pass byte for byte, dependency, build and
- * cache directories don't, a file the check hashes passes from under one, the .venv's packages and their sources are
- * listed, a source larger than the filter reads is listed unread and the check reads Unmeasured, and a truncated or
- * corrupt stream fails.
+ * ABOUTME: The host-side filter of the agent's tree against ustar, PAX, and GNU tar archives:
+ * ignored files and hashed files pass, dependency/build/cache dirs are excluded, Python packages
+ * and oversized direct_url.json are tracked, and truncated/corrupt streams fail. A stream the agent's own sandbox
+ * wrote passes under the filter's own headers, and fails on anything that could write outside the tree or past a cap.
  */
 import { spawnSync } from 'node:child_process';
 import {
@@ -21,17 +20,13 @@ import { pipeline } from 'node:stream/promises';
 import { afterAll, describe, expect, it } from 'vitest';
 
 import { reinstallPlan } from './dependency-sources';
-import { DIRECT_URL_CAP, TreeFilter } from './tree-filter';
+import { DIRECT_URL_CAP, TreeFilter, type UntrustedTree } from './tree-filter';
 
 const parent = mkdtempSync(join(tmpdir(), 'tree-filter-'));
 afterAll(() => rmSync(parent, { recursive: true, force: true }));
 
 const LONG = `${'d'.repeat(120)}/${'e'.repeat(120)}`;
 const SITE = '.venv/lib/python3.12/site-packages';
-/**
- * What passes: source, an ignored file, a folder only named like one left out at the root, Yarn's release beside its
- * left-out install output, and a hashed file under one.
- */
 const PASSED: Record<string, string> = {
   'app.js': 'console.log(1)\n',
   '.env.local': 'SECRET=1\n',
@@ -39,7 +34,6 @@ const PASSED: Record<string, string> = {
   '.yarn/releases/yarn-4.9.2.cjs': 'yarn\n',
   'dist/hashed.json': '{}\n',
 };
-/** What doesn't: dependencies, build output, vendored gems, Yarn's install output, caches and the .venv. */
 const LEFT_OUT: Record<string, string> = {
   'node_modules/x/index.js': 'x\n',
   'lib/node_modules/y/y.js': 'y\n',
@@ -53,22 +47,14 @@ const LEFT_OUT: Record<string, string> = {
   [`${SITE}/pay-1.0.0.dist-info/direct_url.json`]:
     '{"url": "https://example.com/pay.whl",\n "archive_info": {}}\n',
 };
-/** Names only PAX and GNU archives hold, past ustar's length or not ASCII, that pass. */
-const LONG_NAMES: Record<string, string> = {
-  [`${LONG}/kept.txt`]: 'long\n',
-  'é.txt': 'accent\n',
-};
-/** A long name that doesn't, its dependency folder past the header's own name field. */
-const LONG_LEFT_OUT: Record<string, string> = {
-  [`${LONG}/node_modules/z.js`]: 'z\n',
-};
+const LONG_NAMES = { [`${LONG}/kept.txt`]: 'long\n', 'é.txt': 'accent\n' };
+const LONG_LEFT_OUT = { [`${LONG}/node_modules/z.js`]: 'z\n' };
 
-/** The archive the host's tar writes in `format` of an `app` folder holding `tree`. */
 function archive(format: string, tree: Record<string, string>): Buffer {
   const dir = mkdtempSync(join(parent, 'in-'));
-  for (const [path, text] of Object.entries(tree)) {
-    mkdirSync(dirname(join(dir, 'app', path)), { recursive: true });
-    writeFileSync(join(dir, 'app', path), text);
+  for (const [p, text] of Object.entries(tree)) {
+    mkdirSync(dirname(join(dir, 'app', p)), { recursive: true });
+    writeFileSync(join(dir, 'app', p), text);
   }
   const r = spawnSync(
     'tar',
@@ -81,10 +67,13 @@ function archive(format: string, tree: Record<string, string>): Buffer {
   return r.stdout;
 }
 
-async function filtered(input: Buffer, keep: string[] = []) {
-  const filter = new TreeFilter('app', keep);
+async function filtered(
+  input: Buffer,
+  keep: string[] = [],
+  untrusted: UntrustedTree | null = null,
+) {
+  const filter = new TreeFilter('app', keep, untrusted);
   const out: Buffer[] = [];
-  // Small chunks, so headers and data arrive split across them.
   const chunks = Array.from({ length: Math.ceil(input.length / 700) }, (_, i) =>
     input.subarray(i * 700, (i + 1) * 700),
   );
@@ -93,7 +82,6 @@ async function filtered(input: Buffer, keep: string[] = []) {
   return { tar: Buffer.concat(out), filter };
 }
 
-/** The files in an archive, with their text, as the host's tar reads them. */
 function files(tar: Buffer): Record<string, string> {
   const dir = mkdtempSync(join(parent, 'out-'));
   const r = spawnSync('tar', ['-C', dir, '-xf', '-'], { input: tar });
@@ -106,10 +94,7 @@ function files(tar: Buffer): Record<string, string> {
     found.stdout
       .split('\n')
       .filter(Boolean)
-      .map((path) => [
-        path.slice('app/'.length),
-        readFileSync(join(dir, path), 'utf8'),
-      ]),
+      .map((p) => [p.slice('app/'.length), readFileSync(join(dir, p), 'utf8')]),
   );
 }
 
@@ -119,10 +104,10 @@ describe('TreeFilter', () => {
     ['pax', LONG_NAMES, LONG_LEFT_OUT],
     ['gnu', LONG_NAMES, LONG_LEFT_OUT],
   ])(
-    'passes the source and ignored files of a %s archive byte for byte, leaves out dependency, build and cache folders, and keeps a hashed file from under one',
-    async (format, long, longLeftOut) => {
+    'filters %s archive and lists .venv packages',
+    async (format, long, longOut) => {
       const { tar, filter } = await filtered(
-        archive(format, { ...PASSED, ...LEFT_OUT, ...long, ...longLeftOut }),
+        archive(format, { ...PASSED, ...LEFT_OUT, ...long, ...longOut }),
         ['dist/hashed.json'],
       );
       expect(files(tar)).toEqual({ ...PASSED, ...long });
@@ -133,13 +118,15 @@ describe('TreeFilter', () => {
     },
   );
 
-  it('lists a direct_url.json larger than the cap unread, from its header, so the check reads Unmeasured', async () => {
-    // Valid JSON within the cap, padded past it: a filter that read up to the cap would list a source.
+  it('handles oversized direct_url.json, missing .venv, and truncated/corrupt streams', async () => {
     const big = `{"url": "https://example.com/big.whl"}${' '.repeat(DIRECT_URL_CAP)}`;
-    const { filter } = await filtered(
-      archive('pax', { [`${SITE}/big-1.0.0.dist-info/direct_url.json`]: big }),
-    );
-    const pythonPackages = filter.pythonPackages();
+    const pythonPackages = (
+      await filtered(
+        archive('pax', {
+          [`${SITE}/big-1.0.0.dist-info/direct_url.json`]: big,
+        }),
+      )
+    ).filter.pythonPackages();
     expect(pythonPackages).toBe('big-1.0.0.dist-info\t?');
     expect(
       reinstallPlan({
@@ -161,24 +148,227 @@ describe('TreeFilter', () => {
         linked: [],
       }),
     ).toEqual({ refused: "big's direct_url.json can't be read." });
+
+    expect(
+      (
+        await filtered(archive('pax', { 'main.py': 'x = 1\n' }))
+      ).filter.pythonPackages(),
+    ).toBeNull();
+
+    const good = archive('pax', PASSED);
+    const bad = Buffer.from(good);
+    bad[10] = bad[10]! ^ 0xff;
+    await expect(filtered(good.subarray(0, 1124))).rejects.toThrow();
+    await expect(filtered(bad)).rejects.toThrow();
+  });
+});
+
+/** One hand-made tar entry: a ustar header, as any tar could write it, and its data padded to whole blocks. */
+function entry(
+  name: string,
+  type: string,
+  {
+    data = '',
+    link = '',
+    mode = 0o644,
+    size,
+  }: { data?: string; link?: string; mode?: number; size?: number } = {},
+): Buffer {
+  const header = Buffer.alloc(512);
+  const body = Buffer.from(data);
+  header.write(name, 0, 100);
+  header.write(`${mode.toString(8).padStart(7, '0')}\0`, 100);
+  header.write('0001750\0', 108);
+  header.write('0001750\0', 116);
+  header.write(`${(size ?? body.length).toString(8).padStart(11, '0')}\0`, 124);
+  header.write('00000000000\0', 136);
+  header.write(type, 156);
+  header.write(link, 157, 100);
+  header.write('ustar\0', 257);
+  header.write('00', 263);
+  header.write('agent', 265);
+  header.fill(0x20, 148, 156);
+  let sum = 0;
+  for (const byte of header) sum += byte;
+  header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148);
+  return Buffer.concat(
+    [header, body],
+    512 + Math.ceil(body.length / 512) * 512,
+  );
+}
+
+const pax = (records: string) =>
+  entry('PaxHeader', 'x', {
+    data: records
+      .split('\n')
+      .filter(Boolean)
+      .map((record) => {
+        let length = record.length + 2;
+        length += String(length).length;
+        if (String(length).length + record.length + 2 !== length) length++;
+        return `${length} ${record}\n`;
+      })
+      .join(''),
   });
 
-  it('lists no Python packages for a tree with no .venv', async () => {
-    const { filter } = await filtered(archive('pax', { 'main.py': 'x = 1\n' }));
-    expect(filter.pythonPackages()).toBeNull();
+const tarOf = (...entries: Buffer[]) =>
+  Buffer.concat([...entries, Buffer.alloc(1024)]);
+const dir = (name: string) => entry(name, '5', { mode: 0o755 });
+const LIMITS: UntrustedTree = { bytes: 1000, entries: 10 };
+
+describe('TreeFilter on a stream the agent sandbox wrote', () => {
+  it('passes the same files and links under its own headers', async () => {
+    const tree = { ...PASSED, ...LEFT_OUT, ...LONG_NAMES, ...LONG_LEFT_OUT };
+    const input = archive('pax', tree);
+    const trusted = files((await filtered(input, ['dist/hashed.json'])).tar);
+    const { tar, filter } = await filtered(input, ['dist/hashed.json'], {
+      bytes: 1024 * 1024,
+      entries: 1000,
+    });
+    expect(files(tar)).toEqual(trusted);
+    expect(filter.pythonPackages()?.split('\n')).toHaveLength(2);
+    const listed = spawnSync('tar', ['-tvf', '-', '--numeric-owner'], {
+      input: tar,
+      encoding: 'utf8',
+    }).stdout;
+    expect(listed).not.toContain('1000/1000');
+    expect(listed).toContain('0/0');
+
+    const linked = await filtered(
+      tarOf(
+        dir('app/'),
+        entry('app/run.sh', '0', { data: 'echo hi\n', mode: 0o4755 }),
+        entry('app/again.sh', '1', { link: 'app/run.sh' }),
+        entry('app/latest', '2', { link: '../../etc' }),
+      ),
+      [],
+      LIMITS,
+    );
+    const out = mkdtempSync(join(parent, 'linked-'));
+    expect(
+      spawnSync('tar', ['-C', out, '-xf', '-'], { input: linked.tar }).status,
+    ).toBe(0);
+    expect(readFileSync(join(out, 'app/again.sh'), 'utf8')).toBe('echo hi\n');
+    const modes = spawnSync(
+      'stat',
+      ['-c', '%a %F', join(out, 'app/run.sh'), join(out, 'app/latest')],
+      {
+        encoding: 'utf8',
+      },
+    ).stdout;
+    expect(modes).toBe('755 regular file\n777 symbolic link\n');
   });
 
   it.each([
-    ['cut short', (tar: Buffer) => tar.subarray(0, 1024 + 100)],
     [
-      'with a corrupt header',
-      (tar: Buffer) => {
-        const bad = Buffer.from(tar);
-        bad[10] = bad[10]! ^ 0xff;
-        return bad;
-      },
+      'a global header',
+      'a global header',
+      [entry('pax_global_header', 'g', { data: '20 comment=agent\n' })],
     ],
-  ])('fails a stream %s', async (_case, spoil) => {
-    await expect(filtered(spoil(archive('pax', PASSED)))).rejects.toThrow();
+    ['a device node', 'an entry type', [entry('app/null', '3')]],
+    ['a FIFO', 'an entry type', [entry('app/pipe', '6')]],
+    [
+      'a sparse file',
+      'a PAX record',
+      [pax('GNU.sparse.map=0,10\n'), entry('app/big', '0', { data: 'x' })],
+    ],
+    [
+      'a file under a link',
+      'an entry under a file or link',
+      [
+        entry('app/out', '2', { link: '/etc' }),
+        entry('app/out/profile.d/x.sh', '0', { data: 'x' }),
+      ],
+    ],
+    [
+      'a directory under a file',
+      'an entry under a file or link',
+      [entry('app/a', '0', { data: 'x' }), dir('app/a/b/')],
+    ],
+    [
+      'an entry named twice',
+      'an entry twice',
+      [entry('app/a', '0', { data: 'x' }), entry('app/a', '0', { data: 'y' })],
+    ],
+    [
+      'a link over a directory',
+      'a file or link over a directory',
+      [
+        entry('app/d/x', '0', { data: 'x' }),
+        entry('app/d', '2', { link: '/etc' }),
+      ],
+    ],
+    [
+      'a hard link to no file before it',
+      'a hard link to no file before it',
+      [
+        entry('app/a', '1', { link: 'app/b' }),
+        entry('app/b', '0', { data: 'x' }),
+      ],
+    ],
+    [
+      'a hard link outside the tree',
+      'an entry outside the tree',
+      [entry('app/shadow', '1', { link: 'etc/shadow' })],
+    ],
+    [
+      'a parent path',
+      'an entry outside the tree',
+      [entry('app/../etc/ld.so.preload', '0', { data: 'x' })],
+    ],
+    [
+      'data on a link',
+      'data on an entry that holds none',
+      [entry('app/l', '2', { link: 'x', size: 512 }), Buffer.alloc(512)],
+    ],
+    [
+      'a link under a dot',
+      'a path',
+      [
+        dir('app/d/'),
+        entry('app/d/./x', '2', { link: '/etc' }),
+        entry('app/d/x/f', '0', { data: 'x' }),
+      ],
+    ],
+    [
+      'a second spelling',
+      'a path',
+      [
+        entry('app/a', '0', { data: 'x' }),
+        entry('app/./a', '0', { data: 'y' }),
+      ],
+    ],
+    [
+      'too many entries',
+      'too many entries',
+      Array.from({ length: 11 }, (_, i) => entry(`app/f${i}`, '0')),
+    ],
+    [
+      'too many bytes',
+      'too many bytes',
+      [entry('app/big', '0', { data: 'x'.repeat(1001) })],
+    ],
+  ])('fails %s', async (_, reason, entries) => {
+    await expect(
+      filtered(tarOf(dir('app/'), ...entries), [], LIMITS),
+    ).rejects.toThrow(reason);
+  });
+
+  it('fails a tree whose root is not a directory', async () => {
+    await expect(
+      filtered(tarOf(entry('app', '2', { link: '/' })), [], LIMITS),
+    ).rejects.toThrow('a path');
+  });
+
+  it('leaves out at the source only what no kept path is under', () => {
+    const excludes = new TreeFilter(
+      'app',
+      ['dist/hashed.json', 'pkg/node_modules/x/check.js'],
+      LIMITS,
+    ).sourceExcludes();
+    expect(excludes.atRoot).not.toContain('dist');
+    expect(excludes.atRoot).toContain('.git');
+    expect(excludes.anywhere).not.toContain('node_modules');
+    expect(excludes.anywhere).toContain('.venv');
   });
 });

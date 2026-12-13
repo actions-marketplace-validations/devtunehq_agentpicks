@@ -106,7 +106,7 @@ export interface SelfRunInput {
   platform: SandboxPlatform;
   /**
    * Starts each stage of the run for the person running it, named as "Running Codex". The provider starts the one
-   * its sandbox starts in (`agentImageProvider`), after any agent image build.
+   * each sandbox starts in (`agentImageProvider`), the agent's after any agent image build and the check's own.
    */
   stage: RunProgress['stage'];
   /** Where the agent's steps and the early stop's pick go while the agent runs; unset reads none. */

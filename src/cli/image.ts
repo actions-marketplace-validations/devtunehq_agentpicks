@@ -21,7 +21,10 @@ import {
 } from '../assets/sandbox-assets';
 import { isVersionedAgent } from '../run/agent-version';
 import { SETUP_TIMEOUT_SEC } from '../run/limits';
-import { SANDBOX_IMAGE_RUN } from '../sandbox-image/context';
+import {
+  SANDBOX_IMAGE_STEPS,
+  SINGLE_STEP_SANDBOX_IMAGE_RUN,
+} from '../sandbox-image/context';
 import {
   assertFreeSpace,
   DOCKER_SANDBOX_CPUS,
@@ -45,6 +48,7 @@ import { agentpicksInvocation } from './invocation';
 import {
   agentStages,
   type RunProgress,
+  STARTING_CHECK_SANDBOX,
   STARTING_SANDBOX,
 } from './run-progress';
 
@@ -146,7 +150,7 @@ export function agentImageTag(
  * `provider`. Called with a run's `stage`, it gives that run's provider: the first creation of any run ensures the
  * image (`ensureAgentImage`), showing the install on that run's stage, so the image is built just before the agent's
  * first run, and at most once. A run that starts while another run's build is going, or before it starts, shows
- * `Waiting for <agent>'s image` from the build's start until the image is ready. Each creation then starts its run's `Starting the sandbox` stage. A failed build
+ * `Waiting for <agent>'s image` from the build's start until the image is ready. Each creation then starts its run's `Starting the sandbox` stage, or `Starting the check sandbox` for a success check's own sandbox. A failed build
  * fails that creation at `job` (`SandboxSetupError`), as a failed install did, and every later one with the same
  * error without building again, leaving other agents' runs alone. Aborting `signal` stops a build in progress.
  */
@@ -184,7 +188,7 @@ export function agentImageProvider({
       // A built image skips ensureAgentImage's own check: once the run is interrupted, no sandbox starts.
       image.signal?.throwIfAborted();
       // Once, after any install, so a run that builds the image shows the install, then the sandbox starting.
-      stage(STARTING_SANDBOX);
+      stage(options.check ? STARTING_CHECK_SANDBOX : STARTING_SANDBOX);
       return provider(tag).create(options);
     },
     get: (id) => provider(image.sandbox).get(id),
@@ -410,7 +414,7 @@ export async function removeOlderImages(
 
 /**
  * Removes every labelled container and its network, expired orphan networks, then every labelled image and the build
- * cache of the sandbox image's runtimes step and the agent images' install step (`pruneImageBuildCache`), reading the
+ * cache of the sandbox image's stages and the agent images' install step (`pruneImageBuildCache`), reading the
  * environment and Docker CLI config as `docker build` does.
  */
 export async function cleanupDocker(
@@ -467,31 +471,54 @@ function literalPattern(text: string): string {
   return text.replace(/[.*+?$(){}|]/g, '[$&]');
 }
 
-/**
- * The descriptions of the build cache records `cleanupDocker` removes, as BuildKit writes each step's command after
- * `mount / from exec`: the agent images' install step, and the sandbox image's runtimes step, which a local build of
- * the sandbox image leaves (a pulled one leaves none).
- */
-export const IMAGE_BUILD_CACHE_STEPS = [AGENT_IMAGE_RUN, SANDBOX_IMAGE_RUN].map(
-  (command) => `mount / from exec bash -lc ${command}`,
-);
-
-/** The `docker buildx prune` and `du` filter that matches only the build cache record with this whole description. */
-export function buildCacheFilter(description: string): string {
-  return `description~="^${literalPattern(description)}$"`;
+/** The whole description BuildKit writes for a `RUN ["bash", "-lc", command]` step's record, as a pattern. */
+function runPattern(command: string): string {
+  return `^${literalPattern(`mount / from exec bash -lc ${command}`)}$`;
 }
 
 /**
- * Removes the build cache records of the agent images' install step and the sandbox image's runtimes step
- * (`IMAGE_BUILD_CACHE_STEPS`, one prune each), from the builder `docker build` used, and returns the bytes Docker
- * reports freed. Docker can't label build cache, so the records are found by each step's whole description, and no
- * other cache is touched. BuildKit removes only records
- * nothing uses: a build in progress keeps its own, and an image still on disk keeps the record it shares.
+ * The whole description BuildKit writes for a `COPY` step's record, as a pattern: the step's number and the
+ * Dockerfile's step count come first (`[ 3/13] COPY …`), matched by their shape, with any character closing them since
+ * a `]` can't be written the same way for Docker's filter and for JavaScript.
+ */
+function copyPattern(copy: string): string {
+  return `^[[] *[0-9]+/[0-9]+. ${literalPattern(`COPY ${copy}`)}$`;
+}
+
+/**
+ * Patterns for the whole descriptions of the build cache records `cleanupDocker` removes, leaf to root, in a syntax
+ * Docker's filter and JavaScript read alike: the agent images' install step, then the sandbox image's stages from the
+ * last step to the first (`SANDBOX_IMAGE_STEPS`, which a local build of the sandbox image leaves and a pulled one
+ * doesn't), then the single step an older agentpicks built it in. An agent image's `COPY root/ /` step is left out: any
+ * Dockerfile can describe a step that way.
+ */
+export const IMAGE_BUILD_CACHE_PATTERNS: readonly string[] = [
+  runPattern(AGENT_IMAGE_RUN),
+  ...[...SANDBOX_IMAGE_STEPS]
+    .reverse()
+    .map((step) =>
+      'copy' in step ? copyPattern(step.copy) : runPattern(step.run),
+    ),
+  runPattern(SINGLE_STEP_SANDBOX_IMAGE_RUN),
+];
+
+/** The `docker buildx prune` filter for the build cache records whose description matches `pattern`. */
+function buildCacheFilter(pattern: string): string {
+  return `description~="${pattern}"`;
+}
+
+/**
+ * Removes the build cache records `IMAGE_BUILD_CACHE_PATTERNS` describe, one prune each in its order, from the builder
+ * `docker build` used, and returns the bytes Docker reports freed. Docker can't label build cache, so the records are
+ * found by their whole descriptions, and no other cache is touched. BuildKit removes only records nothing uses: a
+ * build in progress keeps its own, an image still on disk keeps the record it shares, and a record keeps the one it
+ * was built on, which is why the order runs leaf to root. A local sandbox image's records stay while an agent image's
+ * `COPY root/ /` record is built on them.
  * `docker build` builds on the current Docker context's builder, whatever `docker buildx use` chose, unless
  * BUILDX_BUILDER is set (the docker CLI's version decides whether it is honoured) or the Docker CLI config aliases
  * `builder` (`docker buildx install`), when it builds on buildx's chosen builder. Zero, with no prune, when Docker
  * has no buildx, since the images then built on the classic builder (`builderEnv`). Null, with nothing removed, when
- * the builder can't be known, and whenever Docker doesn't answer either prune with the total it freed: a buildx or
+ * the builder can't be known, and whenever Docker doesn't answer any prune with the total it freed: a buildx or
  * daemon that refuses the filter, or any other failure.
  */
 async function pruneImageBuildCache(
@@ -504,7 +531,7 @@ async function pruneImageBuildCache(
   if (builder === null) return null;
   let freed: number | null = 0;
   // One prune per filter: how BuildKit combines several filters in one prune isn't documented.
-  for (const step of IMAGE_BUILD_CACHE_STEPS) {
+  for (const pattern of IMAGE_BUILD_CACHE_PATTERNS) {
     const r = await run([
       'buildx',
       'prune',
@@ -512,7 +539,7 @@ async function pruneImageBuildCache(
       builder,
       '--force',
       '--filter',
-      buildCacheFilter(step),
+      buildCacheFilter(pattern),
     ]);
     const total = /^Total:\s*(\S+)\s*$/m.exec(r.stdout)?.[1];
     const bytes = r.exitCode === 0 && total ? dockerBytes(total) : null;

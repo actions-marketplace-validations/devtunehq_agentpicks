@@ -118,9 +118,9 @@ export { LOCKED_STARTERS } from './locks';
 export {
   entryBytes,
   packEntries,
+  packLockedStarters,
   parsePackedEntries,
-  renderLockedIndexModule,
-  renderLockedStarterModule,
+  unpackLockedStarters,
   type LockedEntry,
   type LockedStarter,
 } from './locks/locked-files';
@@ -263,6 +263,7 @@ export {
   CHECK_OUTPUT_TAIL_BYTES,
   CHECK_STEP_OUTPUT_BYTES,
   COMMAND_NOT_FOUND_EXIT,
+  checkCommandOptions,
   checkOutputTail,
   checkPhaseResultSchema,
   definitionLimits,

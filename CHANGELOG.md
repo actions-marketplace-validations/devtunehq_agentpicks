@@ -1,5 +1,65 @@
 # Changelog
 
+## 0.17.0
+
+- Sandboxes install Claude Code 2.1.346 and Codex 0.177.3 (were 2.1.295 and
+  0.162.0). `agent-install` and the Action's `install-agent: true` give the
+  same versions.
+- Requests to outside hosts that Node's native `fetch` makes in code the agent
+  runs (the app it builds, its scripts) now go through the run's proxy, and the
+  completed ones appear in `requests.jsonl`.
+- `agentpicks` and `agentpicks --help` now say what a local run shows (picks,
+  and success checks and working calls with `--only use`) and that uploading
+  runs to DevTune gives Pick, Success and Stay rates. The intro that
+  `agentpicks` prints on its own now names a `use` run's success check and
+  working call on its `results` line (`agentpicks --help` keeps `Compare runs`),
+  `results --help` names `WORKING CALL`, and `inspect --help` names a `use`
+  run's working call and live calls to your test keys' hosts.
+- `agentpicks try` runs the README Quickstart's
+  `run --from error-tracking`, with the same defaults and every flag
+  `run --from` takes except `--from`, and comes first in `--help`.
+- A flag 0.16.0 renamed now names its replacement: `run --category` and
+  `init --category` say to use `--from`, and `push --setup` and
+  `agent-install --setup` say to use `--job`. The old flags stay removed.
+- `catalogue --json` lists the common jobs under `commonJobs` (was
+  `categories`), and `catalogue <common job> --json` names it as `commonJob`
+  (was `category`), with no old key kept.
+- `run --from` with an unknown key says "There is no common job", and
+  `doctor`'s `Next:` line suggests `run --from error-tracking`, the
+  Quickstart's command, adding `--agent` only where `run --from` would pick
+  another agent and `--no-upload` only when `AGENTPICKS_REQUIRE_UPLOAD` is
+  set.
+- The sandbox image installs in five layers (trust store, Node, Python,
+  mitmproxy and the agent tools) instead of one, with the same files, so
+  Docker can download them in parallel. The download is the same size.
+- `cleanup` removes the build cache of each of those layers when the sandbox
+  image was built on this machine, unless an agent image was built on it.
+  `doctor` counts only the build cache `cleanup` can remove.
+- `doctor` reports each image's unpacked size, the sum of its layers. It
+  used Docker's image size, which on the containerd image store also counts
+  the compressed download: 2.5 GB for a 1.8 GB sandbox image. `doctor --json`
+  keeps its keys, and `sizeBytes` and `totalBytes` hold the unpacked size.
+  The `cleanup` suggestion uses the same sizes.
+- `inspect` no longer lists under Failures a tool call that exits 143 or 144
+  because a `kill $$`, or a `pkill -f` whose pattern holds no regex operator
+  but `.` and matches the call's own text, ended its shell, anywhere in the
+  call as a command of its own outside any condition, loop or subshell;
+  `--json` marks such a call `benign`.
+- On a run whose agent changed the check, `inspect`'s Next names the check
+  files it changed and the change to make, or, when the bundle doesn't record
+  the files, the command that shows the diff.
+- `inspect --json` gives Next's lines as `next`, an empty list when there are
+  none.
+- When a run's success check starts its own sandbox, the run shows
+  `Starting the check sandbox`, where it showed `Starting the sandbox` a
+  second time.
+- `upload` on a terminal shows each bundle on a status line while it uploads.
+  Piped and `--json` output are unchanged.
+- When `init`'s check files include a file agents often edit, such as
+  `package.json`, a terminal `init` now asks for the files again after the
+  warning. Press Enter to leave that file out, or enter `keep` to keep it.
+  `init --yes` and `--check-files` still warn and write the file.
+
 ## 0.16.0
 
 - Agent Picks now calls a setup a job, and a template a common job, in the
@@ -30,6 +90,19 @@
   project's job with the same job line, and a terminal push offers it too.
 - A copy's job file pushes a request it leaves out (`null`) and a changed
   `requests.improve`, which push used to refuse.
+- A Docker run's success check now runs in a fresh verifier sandbox the
+  agent never touched, so the agent can't change what the check runs on.
+  The CLI copies the agent's work tree across without version control,
+  build output or installed dependencies, reinstalls the dependencies from
+  the public registries with install scripts off, reruns only the
+  installed Node dependencies' own install scripts (never the app's), then
+  runs the check's steps as a separate user. When it can't reinstall them faithfully (a
+  package from outside the public registries, an unpinned Python package,
+  a pnpmfile, Yarn Plug'n'Play or a `packageManager` that doesn't match
+  `yarn.lock`, Bun, or more than one Node lockfile), the check reads
+  `Unmeasured` and `inspect` gives the reason. With test keys, the check
+  goes through the relay after the agent's container is removed, and
+  `counts: check` counts only the check's calls.
 
 ## 0.15.0
 

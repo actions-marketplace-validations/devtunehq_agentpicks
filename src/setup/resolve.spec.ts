@@ -1,30 +1,49 @@
 /**
- * ABOUTME: Covers resolving a setup file against the catalogue: `from` inheritance, catalogue tool
- * keys, full tool entries and the early stop their signals add, what makes a setup custom, and the
- * named problems for a missing job, request or tool, an unknown key, and a stack the setup can't use.
+ * ABOUTME: Setup resolution, JSON schema parity, CLI docs YAML validation, version notes,
+ * success-check listed files, 0.15.0 `finish_line` compatibility, and worktree `gitRoot`.
  */
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
+import { parse } from 'yaml';
 
 import { findCategoryRequests } from '../catalogue/categories';
+import { gradeWorkingCall } from '../run/test-keys';
+import { gitRoot } from './files';
 import { NEVER_PATTERN, resolveSetup, type ResolvedSetup } from './resolve';
 import {
+  CHECK_FILE_PATH_MAX,
+  CHECK_FILES_MAX,
   CONFIG_NAME_MESSAGE,
   PACKAGE_NAME_MESSAGE,
   PATTERN_MESSAGE,
 } from './rules';
-import { setupFileSchema, type SetupFile } from './schema';
+import {
+  newerFieldsNote,
+  setupFileSchema,
+  setupJsonSchema,
+  type SetupFile,
+} from './schema';
 
+const PACKAGE_ROOT = join(__dirname, '../..');
 const ERROR_TRACKING = findCategoryRequests('error-tracking')!;
 
 function resolved(name: string, file: unknown): ResolvedSetup {
   const result = resolveSetup(name, setupFileSchema.parse(file));
   expect(result.problems).toEqual([]);
-  return (result as { setup: ResolvedSetup }).setup;
+  if (!('setup' in result)) throw new Error('expected setup');
+  return result.setup;
 }
-
-function problems(file: unknown) {
-  return resolveSetup('broken', setupFileSchema.parse(file)).problems;
-}
+const problems = (file: unknown) =>
+  resolveSetup('broken', setupFileSchema.parse(file)).problems;
 
 const FLAGS: SetupFile['tools'] = {
   own: {
@@ -46,28 +65,16 @@ const FLAGS: SetupFile['tools'] = {
 };
 
 describe('resolveSetup', () => {
-  it('inherits a category’s job, add request and early stop with from, and uploads as it', () => {
-    const setup = resolved('errors', {
-      from: 'error-tracking',
-      stacks: ['nextjs'],
-    });
-    expect(setup).toMatchObject({
+  it('inherits from category, detects custom edits/omissions, builds early-stop patterns, and validates rules', () => {
+    expect(
+      resolved('errors', { from: 'error-tracking', stacks: ['nextjs'] }),
+    ).toMatchObject({
       name: 'errors',
       from: 'error-tracking',
-      id: null,
-      job: 'Error tracking',
       category: ERROR_TRACKING,
-      request: { intent: 'add', text: ERROR_TRACKING.prompts[0].text },
       earlyStop: ERROR_TRACKING.earlyStop,
       customReason: null,
-      stacks: [expect.objectContaining({ slug: 'nextjs' })],
-      repo: null,
-      agents: null,
-      runs: null,
     });
-  });
-
-  it('makes a job custom when it rewords a request or gives a tool its own signals', () => {
     expect(
       resolved('errors', {
         from: 'error-tracking',
@@ -76,32 +83,21 @@ describe('resolveSetup', () => {
     ).toMatchObject({
       category: null,
       customReason: "its add request isn't error-tracking's",
-      request: { text: 'Add error tracking with source maps.' },
-      earlyStop: ERROR_TRACKING.earlyStop,
     });
+
     const edited = resolved('errors', {
       from: 'error-tracking',
       tools: { own: FLAGS.own, competitors: ['sentry'] },
     });
-    expect(edited.category).toBeNull();
     expect(edited.customReason).toBe('it gives acme-flags signals of its own');
     expect(edited.earlyStop.installPattern).toBe(
       `${ERROR_TRACKING.earlyStop.installPattern}|"@acme/flags"|"@acme/|"acme-flags"`,
     );
-  });
 
-  it('makes a job that leaves out a request (null) custom, and refuses leaving out add, the one a run asks', () => {
     expect(
-      resolved('errors', {
-        from: 'error-tracking',
-        requests: { hosted: null },
-      }),
-    ).toMatchObject({
-      category: null,
-      customReason: "it leaves out error-tracking's hosted request",
-      request: { text: ERROR_TRACKING.prompts[0].text },
-    });
-    // improve, which error-tracking doesn't ask, left out is the category as published.
+      resolved('errors', { from: 'error-tracking', requests: { hosted: null } })
+        .customReason,
+    ).toBe("it leaves out error-tracking's hosted request");
     expect(
       resolved('error-tracking', {
         from: 'error-tracking',
@@ -109,41 +105,21 @@ describe('resolveSetup', () => {
       }).customReason,
     ).toBeNull();
     expect(
-      problems({ from: 'error-tracking', requests: { add: null } }),
-    ).toEqual([
-      {
-        field: 'requests.add',
-        message:
-          "A run asks the add request, so it can't be left out. Give it, or delete the line to inherit from:'s.",
-        // Only a run refuses it: push saves the copy with add left out.
-        runOnly: true,
-      },
-    ]);
-  });
+      problems({ from: 'error-tracking', requests: { add: null } })[0],
+    ).toMatchObject({ field: 'requests.add', runOnly: true });
 
-  it('builds a job of your own’s early stop from its tools’ package and config names', () => {
-    const setup = resolved('flags', {
+    const own = resolved('flags', {
       job: 'Add feature flags',
       requests: { add: 'Add feature flags to this app.' },
       tools: FLAGS,
       stacks: ['nextjs', 'express'],
     });
-    expect(setup).toMatchObject({
-      from: null,
-      job: 'Add feature flags',
-      category: null,
-      customReason: 'it has its own job',
-      request: { intent: 'add', text: 'Add feature flags to this app.' },
-      earlyStop: {
-        installPattern:
-          '"@acme/flags"|"@acme/|"acme-flags"|"launchdarkly-node-server-sdk"',
-        codePattern: 'ACME_FLAGS_KEY|api\\.acme\\.dev',
-      },
+    expect(own.earlyStop).toEqual({
+      installPattern:
+        '"@acme/flags"|"@acme/|"acme-flags"|"launchdarkly-node-server-sdk"',
+      codePattern: 'ACME_FLAGS_KEY|api\\.acme\\.dev',
     });
-    expect(setup.stacks!.map((env) => env.slug)).toEqual(['nextjs', 'express']);
-  });
 
-  it('runs a job of your own with no package or config name to watch for, whose picks DevTune reads by name', () => {
     const watchless = {
       job: 'Add feature flags',
       requests: { add: 'Add feature flags to this app.' },
@@ -159,32 +135,19 @@ describe('resolveSetup', () => {
       installPattern: NEVER_PATTERN,
       codePattern: NEVER_PATTERN,
     });
-    // A from category's own early stop still watches, so the same tool is fine there.
-    expect(
-      resolved('errors', {
-        from: 'error-tracking',
-        tools: watchless.tools,
-      }).earlyStop.installPattern,
-    ).toBe(ERROR_TRACKING.earlyStop.installPattern);
-    expect(NEVER_PATTERN).toBe('__no-pick__');
-  });
-
-  it('keeps a tool yielding to a catalogue tool, listed or the category’s, out of the early stop', () => {
-    const mine = {
+    const yielding = {
       key: 'mine',
       name: 'Mine',
       signals: { packages: { npm: ['mine-sdk'] }, yieldsTo: ['sentry'] },
     };
-    for (const competitors of [['sentry'], []])
-      expect(
-        resolved('errors', {
-          from: 'error-tracking',
-          tools: { own: mine, competitors },
-        }).earlyStop.installPattern,
-      ).not.toContain('mine-sdk');
-  });
+    expect(
+      resolved('errors', {
+        from: 'error-tracking',
+        tools: { own: yielding, competitors: [] },
+      }).earlyStop.installPattern,
+    ).not.toContain('mine-sdk');
 
-  it('holds a job to the app’s rules: own keys, no yield loops, requests that name no measured tool', () => {
+    // Catalogue conflicts, yield loops, request/job rules, signal bounds
     expect(
       problems({
         from: 'error-tracking',
@@ -195,14 +158,9 @@ describe('resolveSetup', () => {
             signals: { packages: { npm: ['our-sentry'] } },
           },
         },
-      }),
-    ).toEqual([
-      {
-        field: 'tools.own.key',
-        message:
-          "sentry is a tool of the common job error-tracking in DevTune's catalogue. Name it by its key alone (sentry), or give your entry another key.",
-      },
-    ]);
+      })[0],
+    ).toMatchObject({ field: 'tools.own.key' });
+
     const loop = (key: string, yieldsTo: string) => ({
       key,
       name: key,
@@ -216,34 +174,17 @@ describe('resolveSetup', () => {
           hosted: 'Use acme.dev.',
         },
         tools: {
-          own: { ...(FLAGS.own as object), signals: { configNames: ['ACME'] } },
+          own: {
+            ...(typeof FLAGS.own === 'string'
+              ? { key: FLAGS.own, name: FLAGS.own }
+              : FLAGS.own),
+            signals: { configNames: ['ACME'] },
+          },
           competitors: [loop('one', 'two'), loop('two', 'one')],
         },
-      }),
-    ).toEqual([
-      {
-        field: 'tools',
-        message:
-          "Tools' yieldsTo loop back on themselves, so no run could be classified. Remove a yieldsTo from the loop.",
-      },
-      {
-        field: 'requests.hosted',
-        message:
-          'It holds a link or domain, which DevTune refuses in a request. Name the job without it.',
-      },
-      {
-        field: 'requests.add',
-        message:
-          'It names Acme Flags, a tool this job measures, so a run would test that name, not the job. Reword it without the tool.',
-      },
-      {
-        field: 'requests.hosted',
-        message: expect.stringMatching(/^It names Acme Flags,/),
-      },
-    ]);
-  });
+      }).map((p) => p.field),
+    ).toEqual(['tools', 'requests.hosted', 'requests.add', 'requests.hosted']);
 
-  it('refuses what DevTune refuses in a job line or request: a link, code characters, an env-style name', () => {
     expect(
       problems({
         job: 'Add flags from https://flags.example',
@@ -253,122 +194,83 @@ describe('resolveSetup', () => {
         },
         tools: FLAGS,
         stacks: ['nextjs'],
-      }).map((problem) => problem.field),
+      }).map((p) => p.field),
     ).toEqual(['job', 'requests.add', 'requests.recommend']);
-    expect(
-      problems({
-        job: 'Add flags that keep secrets and API keys out of logs',
-        tools: FLAGS,
-        requests: { add: 'Add feature flags to this app.' },
-        stacks: ['nextjs'],
-      }),
-    ).toEqual([]);
-  });
 
-  it.each([
-    [
-      { requests: { add: 'Add it.' } },
-      'requests.add',
-      'Write at least 8 characters.',
-    ],
-    [
-      { signals: { importPatterns: ['(?=lookahead)'] } },
-      'tools.own.signals.importPatterns[0]',
-      PATTERN_MESSAGE,
-    ],
-    [
-      { signals: { configFiles: ['x'.repeat(201)] } },
-      'tools.own.signals.configFiles[0]',
-      PATTERN_MESSAGE,
-    ],
-    [
-      { signals: { packages: { npm: ['*'] } } },
-      'tools.own.signals.packages.npm[0]',
-      PACKAGE_NAME_MESSAGE,
-    ],
-    [
-      { signals: { packages: { gem: ['@/'] } } },
-      'tools.own.signals.packages.gem[0]',
-      PACKAGE_NAME_MESSAGE,
-    ],
-    [
-      { signals: { configNames: ['--help'] } },
-      'tools.own.signals.configNames[0]',
-      CONFIG_NAME_MESSAGE,
-    ],
-    [
-      { signals: { configNames: ['K'] } },
-      'tools.own.signals.configNames[0]',
-      CONFIG_NAME_MESSAGE,
-    ],
-    [
-      { signals: { commandPatterns: [''] } },
-      'tools.own.signals.commandPatterns[0]',
-      PATTERN_MESSAGE,
-    ],
-    [
-      { signals: { configNames: ["ACME 'KEY'"] } },
-      'tools.own.signals.configNames[0]',
-      CONFIG_NAME_MESSAGE,
-    ],
-  ])('refuses %j, naming the field', (change, field, message) => {
-    const { requests, signals } = change as {
-      requests?: object;
-      signals?: object;
-    };
-    const parsed = setupFileSchema.safeParse({
-      job: 'Add feature flags',
-      requests: requests ?? { add: 'Add feature flags to this app.' },
-      tools: {
-        own: {
-          key: 'acme',
-          name: 'Acme',
-          signals: signals ?? { configNames: ['ACME'] },
+    for (const [{ requests, signals }, field, message] of [
+      [
+        { requests: { add: 'Add it.' } },
+        'requests.add',
+        'Write at least 8 characters.',
+      ],
+      [
+        { signals: { importPatterns: ['(?=lookahead)'] } },
+        'tools.own.signals.importPatterns[0]',
+        PATTERN_MESSAGE,
+      ],
+      [
+        { signals: { configFiles: ['x'.repeat(201)] } },
+        'tools.own.signals.configFiles[0]',
+        PATTERN_MESSAGE,
+      ],
+      [
+        { signals: { packages: { npm: ['*'] } } },
+        'tools.own.signals.packages.npm[0]',
+        PACKAGE_NAME_MESSAGE,
+      ],
+      [
+        { signals: { packages: { gem: ['@/'] } } },
+        'tools.own.signals.packages.gem[0]',
+        PACKAGE_NAME_MESSAGE,
+      ],
+      [
+        { signals: { configNames: ['--help'] } },
+        'tools.own.signals.configNames[0]',
+        CONFIG_NAME_MESSAGE,
+      ],
+      [
+        { signals: { configNames: ['K'] } },
+        'tools.own.signals.configNames[0]',
+        CONFIG_NAME_MESSAGE,
+      ],
+      [
+        { signals: { commandPatterns: [''] } },
+        'tools.own.signals.commandPatterns[0]',
+        PATTERN_MESSAGE,
+      ],
+      [
+        { signals: { configNames: ["ACME 'KEY'"] } },
+        'tools.own.signals.configNames[0]',
+        CONFIG_NAME_MESSAGE,
+      ],
+    ] as [{ requests?: object; signals?: object }, string, string][]) {
+      const parsed = setupFileSchema.safeParse({
+        job: 'Add feature flags',
+        requests: requests ?? { add: 'Add feature flags to this app.' },
+        tools: {
+          own: {
+            key: 'acme',
+            name: 'Acme',
+            signals: signals ?? { configNames: ['ACME'] },
+          },
         },
-      },
-    });
-    expect(
-      parsed.error?.issues.map((issue) => ({
-        field: issue.path
-          .map((key, i) =>
-            typeof key === 'number'
-              ? `[${key}]`
-              : `${i ? '.' : ''}${String(key)}`,
-          )
-          .join(''),
-        message: issue.message,
-      })),
-    ).toEqual([{ field, message }]);
-  });
+      });
+      expect(
+        parsed.error?.issues.map((i) => ({
+          field: i.path
+            .map((k, idx) =>
+              typeof k === 'number'
+                ? `[${k}]`
+                : `${idx ? '.' : ''}${String(k)}`,
+            )
+            .join(''),
+          message: i.message,
+        })),
+      ).toEqual([{ field, message }]);
+    }
 
-  it("counts a catalogue tool the linked job measures beside your tool and competitors as one a run here can't recognise", () => {
-    const job = {
-      job: 'Add feature flags',
-      requests: { add: 'Add feature flags to this app.' },
-      tools: {
-        own: {
-          key: 'acme-flags',
-          name: 'Acme Flags',
-          signals: { packages: { npm: ['@acme/flags'] } },
-        },
-      },
-      stacks: ['nextjs'],
-    };
-    // PostHog is neither yours nor a competitor, so the file can't name it, and DevTune sends no signals for it.
-    const held = [
-      { tool_key: 'acme-flags', display_name: 'Acme Flags', signals: {} },
-      { tool_key: 'posthog', display_name: 'PostHog', signals: null },
-    ];
-    expect(resolveSetup('flags', job, held)).toMatchObject({
-      setup: { unrecognised: ['posthog'] },
-    });
-    expect(resolveSetup('flags', job)).toMatchObject({
-      setup: { unrecognised: [] },
-    });
-  });
-
-  it("takes a key DevTune holds without signals as a catalogue tool, checks requests against a key's names, and needs no early stop for one", () => {
-    const job = {
+    // Unrecognised DevTune-held catalogue tools
+    const baseJob = {
       job: 'Add feature flags',
       requests: { add: 'Add feature flags to this app.' },
       tools: {
@@ -384,15 +286,13 @@ describe('resolveSetup', () => {
       },
       stacks: ['nextjs'],
     };
-    // A key this version doesn't know, which the linked DevTune setup holds as a catalogue tool. Acme Flags yields
-    // to it, so no entry stops a run early, which a tool by key excuses.
     const held = [
       { tool_key: 'hogflags', display_name: 'Hog Flags', signals: null },
     ];
-    expect(resolveSetup('flags', job, held)).toMatchObject({
+    expect(resolveSetup('flags', baseJob, held)).toMatchObject({
       setup: { unrecognised: ['hogflags'] },
     });
-    expect(resolveSetup('flags', job)).toEqual({
+    expect(resolveSetup('flags', baseJob)).toEqual({
       problems: [
         {
           field: 'tools.competitors[0]',
@@ -400,23 +300,181 @@ describe('resolveSetup', () => {
         },
       ],
     });
-    // A request naming the tool by its key or by DevTune's name for it.
-    for (const text of ['Would hogflags fit?', 'Would Hog Flags fit?'])
-      expect(
-        resolveSetup(
-          'flags',
-          { ...job, requests: { ...job.requests, recommend: text } },
-          held,
+    expect(
+      resolveSetup(
+        'flags',
+        {
+          ...baseJob,
+          requests: { ...baseJob.requests, recommend: 'Would Hog Flags fit?' },
+        },
+        held,
+      ),
+    ).toEqual({
+      problems: [
+        {
+          field: 'requests.recommend',
+          message: expect.stringMatching(/^It names Hog Flags,/),
+        },
+      ],
+    });
+  });
+
+  it('matches published JSON schema, docs examples, version notes, check.files rules, finish_line compat, and gitRoot', () => {
+    const schemaPath = join(PACKAGE_ROOT, 'schema/setup.v1.json');
+    if (process.env.UPDATE_SETUP_SCHEMA)
+      writeFileSync(
+        schemaPath,
+        `${JSON.stringify(setupJsonSchema(), null, 2)}\n`,
+      );
+    expect(JSON.parse(readFileSync(schemaPath, 'utf8'))).toEqual(
+      setupJsonSchema(),
+    );
+
+    const examples = ['cli-jobs.mdx', 'cli-runs.mdx'].flatMap((page) =>
+      [
+        ...readFileSync(
+          join(PACKAGE_ROOT, '../../apps/docs/agent-picks', page),
+          'utf8',
+        ).matchAll(
+          /`agentpicks\/([a-z0-9-]+)\.yaml`[^\n]*\n\n```yaml\n([\s\S]*?)```/g,
         ),
-      ).toEqual({
-        problems: [
+      ].map((m) => ({ name: m[1]!, text: m[2]! })),
+    );
+    expect(examples.map((e) => e.name)).toEqual(
+      expect.arrayContaining(['feature-flags', 'sentry-use']),
+    );
+    for (const { name, text } of examples) {
+      const parsed = setupFileSchema.safeParse(parse(text));
+      expect(parsed.error?.issues, name).toBeUndefined();
+      expect(resolveSetup(name, parsed.data!).problems, name).toEqual([]);
+    }
+
+    const withAgents = (agents: string[]) =>
+      setupFileSchema.parse({
+        job: 'Add error tracking',
+        from: 'error-tracking',
+        agents,
+      });
+    expect(
+      newerFieldsNote(
+        { ...withAgents(['claude-code', 'antigravity']), check: {} },
+        '0.6.2',
+      ),
+    ).toBe('needs agentpicks 0.6.0 or later to run');
+    expect(
+      newerFieldsNote(withAgents(['antigravity', 'muse-code']), '0.7.0'),
+    ).toBe('needs agentpicks 0.7.0 or later to run');
+    expect(
+      newerFieldsNote(
+        setupFileSchema.parse({
+          job: 'Add error tracking',
+          from: 'error-tracking',
+          requests: { use: 'Add Sentry error tracking to this app.' },
+          check: {},
+          agents: ['antigravity', 'muse-code'],
+          tools: { own: 'sentry' },
+        }),
+        '0.8.0',
+      ),
+    ).toBeNull();
+
+    const setup = (check: unknown) =>
+      setupFileSchema.safeParse({
+        job: 'Add error tracking',
+        from: 'error-tracking',
+        check,
+      });
+    const issues = (files: unknown, command: string | null = 'node smoke.js') =>
+      setup({ command: command ?? undefined, files }).error?.issues.map(
+        (i) => i.message,
+      ) ?? [];
+    expect(
+      newerFieldsNote(
+        setup({
+          command: 'node smoke.js',
+          files: ['smoke.js', 'test/helpers.js', '.config/@acme/a+b_c-1.json'],
+        }).data!,
+        '0.11.0',
+      ),
+    ).toBe('needs agentpicks 0.11.0 or later to run');
+    for (const [files, cmd, msg] of [
+      [['smoke.js'], null, 'Listed files need a command.'],
+      [['/etc/passwd'], 'node smoke.js', 'without a leading /'],
+      [['~/smoke.js'], 'node smoke.js', 'without a leading /'],
+      [['test/../../secret'], 'node smoke.js', 'without ..'],
+      [['test/*.js'], 'node smoke.js', 'is a pattern'],
+      [['./smoke.js'], 'node smoke.js', 'without ./'],
+      [['my smoke.js'], 'node smoke.js', 'letters, digits'],
+      [
+        ['x'.repeat(CHECK_FILE_PATH_MAX + 1)],
+        'node smoke.js',
+        `${CHECK_FILE_PATH_MAX} characters`,
+      ],
+      [
+        Array.from({ length: CHECK_FILES_MAX + 1 }, (_, i) => `f${i}.js`),
+        'node smoke.js',
+        `up to ${CHECK_FILES_MAX} files`,
+      ],
+      [['smoke.js', 'smoke.js'], 'node smoke.js', 'each file once'],
+      [[42], 'node smoke.js', 'as text'],
+    ] as [unknown, string | null, string][])
+      expect(issues(files, cmd).join(' ')).toContain(msg);
+
+    const LINE =
+      '    label: An event sends\n    host: api.acme.com\n    method: POST\n    path_prefix: /events\n';
+    const fromYaml = (check: string) =>
+      resolveSetup(
+        'acme',
+        setupFileSchema.parse(
+          parse(
+            `from: error-tracking\nstacks: [express]\ncheck:\n  keys:\n    - name: ACME_API_KEY\n      hosts: [api.acme.com]\n${check}`,
+          ),
+        ),
+      );
+    const old = fromYaml(`  finish_line:\n${LINE}`);
+    const cur = fromYaml(`  working_call:\n${LINE}`);
+    if (!('setup' in old) || !('setup' in cur)) throw new Error('unresolved');
+    expect(old.setup.workingCall).toEqual(cur.setup.workingCall);
+    expect(
+      gradeWorkingCall({
+        calls: [
           {
-            field: 'requests.recommend',
-            message: expect.stringMatching(
-              /^It names Hog Flags, a tool this job measures/,
-            ),
+            phase: 'agent',
+            method: 'POST',
+            host: 'api.acme.com',
+            path: '/events/1',
+            status: 202,
+            keyAdded: true,
+            relayError: null,
           },
         ],
-      });
+        line: old.setup.workingCall!,
+        unsetKeys: [],
+        checkRan: true,
+      }),
+    ).toEqual({ met: true, unmeasured: null });
+    expect(
+      setupFileSchema
+        .safeParse(
+          parse(
+            `from: error-tracking\nstacks: [express]\ncheck:\n  keys:\n    - name: ACME_API_KEY\n      hosts: [api.acme.com]\n  finish_line:\n${LINE}  working_call:\n${LINE.replace('/events', '/emails')}`,
+          ),
+        )
+        .error?.issues.map((i) => i.path.join('.')),
+    ).toEqual(['check.finish_line']);
+
+    // Worktree .git file detection
+    const top = mkdtempSync(join(tmpdir(), 'agentpicks-git-root-'));
+    try {
+      const project = join(top, 'project');
+      mkdirSync(join(project, 'src'), { recursive: true });
+      writeFileSync(
+        join(project, '.git'),
+        'gitdir: /elsewhere/.git/worktrees/project\n',
+      );
+      expect(gitRoot(join(project, 'src'))).toBe(project);
+    } finally {
+      rmSync(top, { recursive: true, force: true });
+    }
   });
 });

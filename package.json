@@ -1,7 +1,7 @@
 {
   "name": "@devtune/agentpicks",
-  "version": "0.16.0",
-  "description": "Test which tools coding agents such as Claude Code and Codex pick when they build your kind of app, on your own machine or in CI",
+  "version": "0.17.0",
+  "description": "Test coding agents such as Claude Code and Codex on your machine or in CI: read picks, run success checks and working calls, and upload runs to DevTune for Pick, Success and Stay rates",
   "license": "Apache-2.0",
   "keywords": [
     "coding-agents",
@@ -44,9 +44,11 @@
     "./setup/rules": "./src/setup/rules.ts",
     "./setup/pattern-rules": "./src/setup/pattern-rules.ts",
     "./test-keys": "./src/run/test-keys.ts",
-    "./test-key-swap": "./src/run/test-key-swap.ts"
+    "./test-key-swap": "./src/run/test-key-swap.ts",
+    "./verifier": "./src/verifier.ts"
   },
   "scripts": {
+    "agent-locks:refresh": "node src/release/agent-locks-refresh.mts",
     "build:cli": "node scripts/build.mjs",
     "clean": "git clean -xdf .turbo node_modules",
     "format": "oxfmt --check \"**/*.{ts,tsx}\"",

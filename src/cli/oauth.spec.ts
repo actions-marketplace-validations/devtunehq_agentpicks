@@ -1,9 +1,5 @@
 /**
- * ABOUTME: The browser sign-in, ported from @devtune/cli's auth tests: PKCE S256 on a loopback
- * redirect, a session saved only once DevTune confirms its project and the Agent Picks Run scope,
- * the browser told only after the save, refusals that leave nothing saved and print no provider
- * payload, the callback's checks, and the refresh's refusal. DevTune answers through a stubbed
- * `fetch`; the loopback callback is real.
+ * ABOUTME: Browser OAuth PKCE S256 sign-in, loopback callback hardening, and session refresh errors.
  */
 import { createHash } from 'node:crypto';
 
@@ -48,21 +44,22 @@ function signIn(
 }
 
 describe('browserLogin', () => {
-  it('proves PKCE S256 on a loopback redirect and saves the project DevTune confirms, then tells the browser', async () => {
+  it('completes PKCE S256 sign-in, saves session after connection check, and renders clean browser HTML', async () => {
     const calls = stubFetch(signInReplies());
     const browser = consentBrowser();
     const saved: OAuthSession[] = [];
-    const { login, notified } = signIn(browser, async (session) => {
-      saved.push(session);
+    const { login, notified } = signIn(browser, async (s) => {
+      saved.push(s);
     });
+    const scopes = [
+      'agent_picks.run',
+      'visibility.read',
+      'actions.write',
+      'project.read',
+    ];
     expect(await login).toEqual({
       project: { id: TARGET.projectId, name: 'Acme' },
-      scopes: [
-        'agent_picks.run',
-        'visibility.read',
-        'actions.write',
-        'project.read',
-      ],
+      scopes,
     });
 
     const { authorize, status, html } = await browser.visit;
@@ -80,10 +77,9 @@ describe('browserLogin', () => {
     });
     expect(new URL(params.redirect_uri!).hostname).toBe('127.0.0.1');
 
-    const registration = JSON.parse(
-      calls.find((c) => c.url === REGISTER)!.body!,
-    );
-    expect(registration).toMatchObject({
+    expect(
+      JSON.parse(calls.find((c) => c.url === REGISTER)!.body!),
+    ).toMatchObject({
       redirect_uris: [params.redirect_uri],
       token_endpoint_auth_method: 'none',
       application_type: 'native',
@@ -104,7 +100,6 @@ describe('browserLogin', () => {
     expect(calls.find((c) => c.url === CONNECTION)!.headers.Authorization).toBe(
       'Bearer access-one',
     );
-
     expect(saved).toEqual([
       {
         type: 'oauth',
@@ -116,12 +111,7 @@ describe('browserLogin', () => {
         accessToken: 'access-one',
         refreshToken: 'refresh-one',
         expiresAt: expect.any(Number),
-        scopes: [
-          'agent_picks.run',
-          'visibility.read',
-          'actions.write',
-          'project.read',
-        ],
+        scopes,
       },
     ]);
     expect(status).toBe(200);
@@ -129,12 +119,8 @@ describe('browserLogin', () => {
     expect(html).not.toMatch(/single-use-code|access-one|refresh-one/);
   });
 
-  it.each([
-    ['token', `POST ${TOKEN}`],
-    ['connection', `GET ${CONNECTION}`],
-  ])(
-    'shows the browser a failure after a %s failure, without provider data, saving nothing',
-    async (_stage, key) => {
+  it('handles token/connection failures without leaking payloads, consent denial, and untrusted discovery', async () => {
+    for (const key of [`POST ${TOKEN}`, `GET ${CONNECTION}`]) {
       stubFetch({
         ...signInReplies(),
         [key]: [{ status: 500, body: { error: 'private MUST NOT PRINT' } }],
@@ -142,48 +128,43 @@ describe('browserLogin', () => {
       const browser = consentBrowser();
       const save = vi.fn();
       const { login } = signIn(browser, save);
-      const error = await login.then(
+      const err = await login.then(
         () => null,
         (e: Error) => e,
       );
-      expect(error?.message).not.toContain('MUST NOT PRINT');
+      expect(err?.message).not.toContain('MUST NOT PRINT');
       expect(save).not.toHaveBeenCalled();
       const { status, html } = await browser.visit;
       expect(status).toBe(400);
       expect(html).not.toMatch(
         /You're signed in|single-use-code|access-one|MUST NOT PRINT/,
       );
-    },
-  );
+    }
 
-  it('never exchanges a code when consent is denied', async () => {
-    const calls = stubFetch(signInReplies());
-    const browser = consentBrowser({ deny: true });
+    const denyCalls = stubFetch(signInReplies());
+    const denyBrowser = consentBrowser({ deny: true });
     const save = vi.fn();
-    const { login } = signIn(browser, save);
-    await expect(login).rejects.toThrow(
+    await expect(signIn(denyBrowser, save).login).rejects.toThrow(
       'Sign-in was not approved. Run agentpicks login to try again.',
     );
-    expect(calls.map((c) => c.url)).not.toContain(TOKEN);
+    expect(denyCalls.map((c) => c.url)).not.toContain(TOKEN);
     expect(save).not.toHaveBeenCalled();
-    expect((await browser.visit).html).toContain('Sign-in was not approved');
-  });
+    expect((await denyBrowser.visit).html).toContain(
+      'Sign-in was not approved',
+    );
 
-  it('stops before registering when discovery names an endpoint off the issuer', async () => {
-    const calls = stubFetch(
+    const discCalls = stubFetch(
       discovery({ token_endpoint: 'https://unexpected.example/token' }),
     );
-    const browser = consentBrowser();
-    const { login } = signIn(browser);
-    await expect(login).rejects.toThrow(
+    await expect(signIn(consentBrowser()).login).rejects.toThrow(
       'OAuth discovery returned an untrusted endpoint.',
     );
-    expect(calls.map((c) => c.url)).not.toContain(REGISTER);
+    expect(discCalls.map((c) => c.url)).not.toContain(REGISTER);
   });
 });
 
-describe('callback', () => {
-  it('refuses a forged state, a second code, another path or host, and a POST, without consuming the sign-in', async () => {
+describe('callback & refreshSession', () => {
+  it('hardens loopback callback against forged state, duplicate codes, wrong path/method/host, and replay', async () => {
     const listener = await callback('random-state');
     try {
       for (const [query, path, method, host] of [
@@ -196,9 +177,9 @@ describe('callback', () => {
         const url = new URL(listener.url);
         if (path) url.pathname = path;
         url.search = query;
-        const answer = await get(url, { method, host });
-        expect(answer.status).toBe(400);
-        expect(answer.headers['cache-control']).toBe('no-store');
+        const ans = await get(url, { method, host });
+        expect(ans.status).toBe(400);
+        expect(ans.headers['cache-control']).toBe('no-store');
       }
       const pending = get(
         new URL(`${listener.url}?state=random-state&code=approved`),
@@ -208,27 +189,25 @@ describe('callback', () => {
         issuer: undefined,
       });
       await listener.complete(true);
-      const answer = await pending;
-      expect(answer.status).toBe(200);
-      expect(answer.headers['referrer-policy']).toBe('no-referrer');
-      expect(answer.headers['x-content-type-options']).toBe('nosniff');
-      expect(answer.html).not.toMatch(/random-state|approved|<script/);
-      const css = answer.html.match(/<style>([\s\S]*?)<\/style>/)![1]!;
-      expect(answer.headers['content-security-policy']).toBe(
+      const ans = await pending;
+      expect(ans.status).toBe(200);
+      expect(ans.headers['referrer-policy']).toBe('no-referrer');
+      expect(ans.headers['x-content-type-options']).toBe('nosniff');
+      expect(ans.html).not.toMatch(/random-state|approved|<script/);
+      const css = ans.html.match(/<style>([\s\S]*?)<\/style>/)![1]!;
+      expect(ans.headers['content-security-policy']).toBe(
         `default-src 'none'; style-src 'sha256-${createHash('sha256').update(css).digest('base64')}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
       );
-      const replay = await get(
-        new URL(`${listener.url}?state=random-state&code=approved`),
-      );
-      expect(replay.status).toBe(400);
+      expect(
+        (await get(new URL(`${listener.url}?state=random-state&code=approved`)))
+          .status,
+      ).toBe(400);
     } finally {
       listener.close();
     }
   });
-});
 
-describe('refreshSession', () => {
-  it('sends the refresh token for the session’s API root and keeps the old one when none is issued', async () => {
+  it('renews sessions and classifies revoked, transient, network, gateway, timeout, and truncated errors', async () => {
     const calls = stubFetch({
       [`POST ${TOKEN}`]: [
         {
@@ -241,8 +220,7 @@ describe('refreshSession', () => {
         },
       ],
     });
-    const renewed = await refreshSession(savedSession(0));
-    expect(renewed).toMatchObject({
+    expect(await refreshSession(savedSession(0))).toMatchObject({
       accessToken: 'access-two',
       refreshToken: 'refresh-one',
     });
@@ -252,11 +230,8 @@ describe('refreshSession', () => {
       refresh_token: 'refresh-one',
       resource: TARGET.baseUrl,
     });
-  });
 
-  it.each([400, 401, 403])(
-    'says the sign-in expired or was revoked when DevTune refuses it (%i), without its payload',
-    async (status) => {
+    for (const status of [400, 401, 403]) {
       stubFetch({
         [`POST ${TOKEN}`]: [
           { status, body: { error_description: 'refresh-one MUST NOT PRINT' } },
@@ -267,12 +242,9 @@ describe('refreshSession', () => {
           'Your DevTune sign-in has expired or was revoked. Run agentpicks login again.',
         ),
       );
-    },
-  );
+    }
 
-  it.each([503, 408, 425, 429])(
-    'says to try again, not to sign in again, when DevTune fails or defers (%i)',
-    async (status) => {
+    for (const status of [503, 408, 425, 429]) {
       stubFetch({ [`POST ${TOKEN}`]: [{ status, body: {} }] });
       await expect(refreshSession(savedSession(0))).rejects.toThrow(
         new SignInError(
@@ -280,63 +252,38 @@ describe('refreshSession', () => {
           { transient: true },
         ),
       );
-    },
-  );
+    }
 
-  it.each([
-    'ECONNREFUSED',
-    'ENOTFOUND',
-    'EAI_AGAIN',
-    'UND_ERR_CONNECT_TIMEOUT',
-    'ERR_SSL_WRONG_VERSION_NUMBER',
-  ])(
-    'says to try again when the renewal never reached DevTune (%s)',
-    async (code) => {
+    for (const code of [
+      'ECONNREFUSED',
+      'ENOTFOUND',
+      'EAI_AGAIN',
+      'UND_ERR_CONNECT_TIMEOUT',
+      'ERR_SSL_WRONG_VERSION_NUMBER',
+    ]) {
       stubFetch({
         [`POST ${TOKEN}`]: [new TypeError('fetch failed', { cause: { code } })],
       });
-      const error = await refreshSession(savedSession(0)).catch(
-        (e: unknown) => e,
-      );
-      expect(error).toMatchObject({ transient: true });
-    },
-  );
+      expect(
+        await refreshSession(savedSession(0)).catch((e) => e),
+      ).toMatchObject({ transient: true });
+    }
 
-  const UNKNOWN = new SignInError(
-    "DevTune's answer to renewing the sign-in didn't arrive, so whether it was renewed is unknown. Run agentpicks login.",
-  );
-
-  it.each([
-    ['times out', new DOMException('timed out', 'TimeoutError')],
-    [
-      'is reset after it was sent',
+    const UNKNOWN = new SignInError(
+      "DevTune's answer to renewing the sign-in didn't arrive, so whether it was renewed is unknown. Run agentpicks login.",
+    );
+    for (const reply of [
+      new DOMException('timed out', 'TimeoutError'),
       new TypeError('fetch failed', { cause: { code: 'ECONNRESET' } }),
-    ],
-  ])(
-    'says the outcome is unknown, to sign in again, when the renewal %s',
-    async (_case, failure) => {
-      stubFetch({ [`POST ${TOKEN}`]: [failure] });
-      const error = await refreshSession(savedSession(0)).catch(
-        (e: unknown) => e,
-      );
-      expect(error).toEqual(UNKNOWN);
-      expect(error).toMatchObject({ transient: false });
-    },
-  );
+      { status: 502, body: {} },
+      { status: 504, body: {} },
+    ]) {
+      stubFetch({ [`POST ${TOKEN}`]: [reply] });
+      const err = await refreshSession(savedSession(0)).catch((e) => e);
+      expect(err).toEqual(UNKNOWN);
+      expect(err).toMatchObject({ transient: false });
+    }
 
-  it.each([502, 504])(
-    'says the outcome is unknown when a gateway answers the renewal (%i)',
-    async (status) => {
-      stubFetch({ [`POST ${TOKEN}`]: [{ status, body: {} }] });
-      const error = await refreshSession(savedSession(0)).catch(
-        (e: unknown) => e,
-      );
-      expect(error).toEqual(UNKNOWN);
-      expect(error).toMatchObject({ transient: false });
-    },
-  );
-
-  it('says the outcome is unknown when the renewal’s answer is cut off', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(
@@ -352,10 +299,8 @@ describe('refreshSession', () => {
           ),
       ),
     );
-    const error = await refreshSession(savedSession(0)).catch(
-      (e: unknown) => e,
-    );
-    expect(error).toEqual(UNKNOWN);
-    expect(error).toMatchObject({ transient: false });
+    const cut = await refreshSession(savedSession(0)).catch((e) => e);
+    expect(cut).toEqual(UNKNOWN);
+    expect(cut).toMatchObject({ transient: false });
   });
 });

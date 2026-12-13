@@ -39,9 +39,13 @@ export interface Sandbox {
   /** The file's text, or null when it does not exist. */
   readFile(path: string): Promise<string | null>;
   /**
-   * Copies the directory `path` into the directory `into` of `target`, through the provider and running nothing in
-   * this sandbox, which it leaves paused; true once copied, false when the copy failed or outlasted `timeoutSec`. Its
-   * tar stream passes through `through` on the way, when given. Only the Docker sandbox has it.
+   * Copies the directory `path` into the directory `into` of `target`, a sandbox from the same provider; true once
+   * copied, false when the copy failed or outlasted `timeoutSec`. Its tar stream passes through `through` on the way.
+   * Docker's runs nothing in this sandbox, which it leaves paused, and copies through the provider. A hosted
+   * sandbox's (Agent37, Vercel, E2B) runs one fixed archive command in this sandbox, which stops the agent's session
+   * first, and copies through the worker: what comes back is untrusted bytes, so `through` must be a `TreeFilter`
+   * with caps for a stream the agent's sandbox wrote, without which it copies nothing, and the tree is held in memory,
+   * never stored.
    */
   copyTreeTo?(
     path: string,
@@ -74,6 +78,8 @@ export interface SandboxCreateOptions {
    * `updateNetworkPolicy` honours it; the caller checks the sandbox it gets back.
    */
   networkPolicy?: SandboxNetworkPolicy;
+  /** True for a success check's own sandbox, apart from the agent's; a provider that starts the run's stages names it so. */
+  check?: boolean;
 }
 
 export interface SandboxProvider {

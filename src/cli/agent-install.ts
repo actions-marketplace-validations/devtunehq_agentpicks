@@ -9,15 +9,14 @@ import { resolve } from 'node:path';
 
 import { z } from 'zod';
 
-import { LOCKED as AGENT_TOOLS_LOCK } from '../locks/agent-tools';
+import { lockedStarter } from '../assets/locked-starter';
 import type { LockedStarter } from '../locks/locked-files';
-import { LOCKED as PI_TOOLS_LOCK } from '../locks/pi-tools';
 import { AGENT_NPM_PACKAGES, type VersionedAgent } from '../run/agent-version';
 import { ANTIGRAVITY_LOCK } from '../run/antigravity-lock';
 import { MUSE_CODE_AARCH64_LOCK, MUSE_CODE_LOCK } from '../run/muse-code-lock';
 import { OPENCODE_LOCK } from '../run/opencode-lock';
 import { formatProblem, readSetupFile } from '../setup/files';
-import { UsageError } from './errors';
+import { refuseRenamedFlag, UsageError } from './errors';
 import type { HostIo } from './host';
 import { agentpicksInvocation } from './invocation';
 import type { CliContext } from './main';
@@ -25,12 +24,17 @@ import { SELF_RUN_AGENTS } from './self-run-agents';
 import { jsonText } from './terminal-text';
 
 /** The committed lock each npm agent is installed from in the sandbox. */
-const NPM_LOCKS: Record<VersionedAgent, LockedStarter> = {
-  claude_code: AGENT_TOOLS_LOCK,
-  codex: AGENT_TOOLS_LOCK,
-  opencode: OPENCODE_LOCK,
-  pi: PI_TOOLS_LOCK,
-};
+function npmLock(agent: VersionedAgent): LockedStarter {
+  switch (agent) {
+    case 'claude_code':
+    case 'codex':
+      return lockedStarter('agent-tools');
+    case 'opencode':
+      return OPENCODE_LOCK;
+    case 'pi':
+      return lockedStarter('pi-tools');
+  }
+}
 
 const lockPackageJson = z.object({
   dependencies: z.record(z.string(), z.string()),
@@ -39,7 +43,7 @@ const lockPackageJson = z.object({
 /** The version of `agent`'s npm package that its committed lock's package.json names. */
 export function lockedNpmVersion(agent: VersionedAgent): string {
   const name = AGENT_NPM_PACKAGES[agent].package;
-  const file = NPM_LOCKS[agent].files.find(
+  const file = npmLock(agent).files.find(
     (entry) => entry.path === 'package.json',
   );
   const version =
@@ -118,6 +122,7 @@ export function agentInstall(
 /** `agentpicks agent-install <agent>`, or `agentpicks agent-install --job <file>`. */
 export function agentInstallCommand(argv: string[], ctx: CliContext): number {
   if (argv[0] === '--job') return setupInstalls(argv.slice(1), ctx);
+  refuseRenamedFlag(argv, 'agent-install', false);
   const [name, ...extra] = argv;
   // Arguments are never echoed beyond the agent's name: a key pasted after the command would be printed.
   if (!name || name.startsWith('-') || extra.length > 0)

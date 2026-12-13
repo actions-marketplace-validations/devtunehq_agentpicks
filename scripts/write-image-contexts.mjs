@@ -21,6 +21,9 @@ if (!out) throw new Error('usage: write-image-contexts.mjs <out-dir>');
 
 const bundleDir = mkdtempSync(join(tmpdir(), 'agentpicks-image-context-'));
 try {
+  const startersPackBase64 = readFileSync(
+    fileURLToPath(new URL('../src/locks/starters.pack.gz', import.meta.url)),
+  ).toString('base64');
   const bundle = join(bundleDir, 'context.mjs');
   await build({
     entryPoints: [
@@ -33,6 +36,10 @@ try {
     format: 'esm',
     target: 'node20',
     mainFields: ['module', 'main'],
+    define: {
+      __AGENTPICKS_STARTERS_PACK_GZ_BASE64__:
+        JSON.stringify(startersPackBase64),
+    },
     outfile: bundle,
     logLevel: 'warning',
   });

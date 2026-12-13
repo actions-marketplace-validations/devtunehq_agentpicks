@@ -11,6 +11,8 @@ import { oneLine } from './results';
 
 /** The stage a run is in while its sandbox starts, after any agent image build. */
 export const STARTING_SANDBOX = 'Starting the sandbox';
+/** The stage a run is in while its success check's own sandbox starts, after the agent's work is collected. */
+export const STARTING_CHECK_SANDBOX = 'Starting the check sandbox';
 
 /**
  * A stage that names the run's agent: its `label`, and `row`, the shorter one a run's row shows when several run at

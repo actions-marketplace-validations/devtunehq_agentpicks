@@ -35,6 +35,7 @@ import type { SetupFile } from '../setup/schema';
 import { CUSTOM_SETUP_CATEGORY_PREFIX, type BundleSetup } from './bundle';
 import {
   parseArgsError,
+  refuseRenamedFlag,
   StackArchitectureError,
   UnknownCategoryError,
   UnknownStackError,
@@ -92,12 +93,17 @@ const RUN_OPTIONS = {
   json: { type: 'boolean', default: false },
 } as const;
 
-function readRunOptions(argv: string[], env: HostIo['env'] = process.env) {
+function readRunOptions(
+  argv: string[],
+  env: HostIo['env'] = process.env,
+  command: 'run' | 'try' = 'run',
+) {
+  refuseRenamedFlag(argv, command);
   // parseArgs reads `--concurrency -1` as a flag with no value; refuse it as the out-of-range number it is.
   const negative = argv[argv.indexOf('--concurrency') + 1];
   if (argv.includes('--concurrency') && negative?.startsWith('-'))
     concurrencyArg(negative);
-  return usage('run', env, () =>
+  return usage(command, env, () =>
     parseArgs({
       args: argv,
       strict: true,
@@ -136,6 +142,27 @@ export function parseRunArgs(
       `Unexpected argument '${positionals[0]}'. Name a job or pass --from, not both.`,
     );
   return categoryArgs(values, '', env);
+}
+
+/** The common job the README Quickstart tries, which `agentpicks try` runs. */
+export const QUICKSTART_JOB = 'error-tracking';
+
+/**
+ * `agentpicks try`: the README Quickstart's `run --from error-tracking`, taking every other flag `run --from` takes.
+ * It names no job and takes no --from, so it can't run anything else.
+ */
+export function parseTryArgs(
+  argv: string[],
+  env: HostIo['env'] = process.env,
+): RunArgs {
+  const { values, positionals } = readRunOptions(argv, env, 'try');
+  if (positionals.length > 0 || values.from !== undefined) {
+    const invocation = agentpicksInvocation(env);
+    throw new UsageError(
+      `${invocation} try runs the common job ${QUICKSTART_JOB}. To try another, run ${invocation} run --from <common job>; to run a job, ${invocation} run <job>.`,
+    );
+  }
+  return categoryArgs({ ...values, from: QUICKSTART_JOB }, '', env);
 }
 
 /** `--from`'s flags, checked; `hint` follows the refusal of a missing common job. */
@@ -376,7 +403,7 @@ export function resolveTest(
   const category = findCategoryRequests(args.category);
   if (!category)
     throw new UnknownCategoryError(
-      `There is no category ${args.category}. Choose one of: ${categoryList()}.`,
+      `There is no common job ${args.category}. Choose one of: ${categoryList()}.`,
     );
   const environment =
     args.repo !== undefined
