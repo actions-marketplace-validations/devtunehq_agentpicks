@@ -324,7 +324,7 @@ export function devtuneSetupFile(
     setup.kind === 'own' ? null : findCategoryRequests(setup.common_job ?? '');
   if (setup.kind !== 'own' && !from)
     return {
-      problem: `It is a job of the category ${setup.common_job}, which this version of agentpicks doesn't have. Update agentpicks, then try again.`,
+      problem: `It is a job from the common job ${setup.common_job}, which this version of agentpicks doesn't have. Update agentpicks, then try again.`,
     };
   const tool = setupTool(setup);
   const requests = Object.fromEntries(

@@ -259,9 +259,10 @@ export function definitionLimits(
  * ends with, so `readSuccessCheck` reads no result but that start's. Every sandbox command runs as root, the agent's
  * included, so the agent can write anything in the phase's directory. The nonce stops a `result.json`, `runner.json` or gate written before the check started, by the agent or a
  * process it left running. It does not stop the agent, root in the sandbox, from replacing the check's runtime (its
- * python3, mitmdump or bash), which sees the nonce. A self-run's after phase runs in a fresh verifier sandbox instead
- * and takes none (`runVerifiedCheck`); a hosted run's still runs in the agent's sandbox, which #7648 tracks.
- * The baseline runs before the agent and takes none.
+ * python3, mitmdump or bash), which sees the nonce, so an after phase runs in a fresh verifier sandbox instead and
+ * takes none: a self-run's in `runVerifiedCheck`, a hosted run's as its own durable steps. Only a hosted after phase
+ * started before verifiers still runs in the agent's sandbox, under its nonce. The baseline runs before the agent and
+ * takes none.
  */
 export function successCheckNonce() {
   return randomBytes(16).toString('hex');

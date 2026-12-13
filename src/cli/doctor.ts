@@ -26,6 +26,7 @@ import {
   type SandboxPlatform,
 } from '../sandbox/platform';
 import { modelFix, planAgent, type AgentPlan } from './agent-plan';
+import { QUICKSTART_JOB } from './args';
 import { PROVIDER_API_KEYS, resolveCredentials } from './credentials';
 import {
   devtuneConfigured,
@@ -42,6 +43,7 @@ import {
   gb,
   readAgentImages,
   readBuildCache,
+  readUnpackedBytes,
   sandboxImage,
   sandboxImageCheck,
 } from './doctor-images';
@@ -188,17 +190,16 @@ export async function doctorCommand(
         ctx.out(`      ${line.status.padEnd(6)}${line.text}`);
     }
     // Not after a failure, and not on a disk doctor couldn't measure: run measures it and refuses one without room.
-    // --no-upload, since an upload can refuse before Docker starts for reasons doctor can't see; not when run keeps
-    // the bundle here without it: signed out, with AGENTPICKS_REQUIRE_UPLOAD unset (run-command.ts's signedOut).
+    // The README Quickstart's run, which runs in express (quick-try.ts's defaultStack), naming --agent only where
+    // `run --from` would pick another. A --from run uploads nothing, and refuses under AGENTPICKS_REQUIRE_UPLOAD
+    // without --no-upload (run-command.ts).
     const diskOk = checks.some(
       (c) => c.check === 'docker-disk' && c.status === 'ok',
     );
-    const staysLocal =
-      !devtuneConfigured(ctx.io) && !ctx.io.env.AGENTPICKS_REQUIRE_UPLOAD;
     if (ok && diskOk && agents.firstReady) {
       ctx.out('');
       ctx.out(
-        `Next: ${invocation} run --from error-tracking --stack express --agent ${agents.firstReady}${staysLocal ? '' : ' --no-upload'}`,
+        `Next: ${invocation} run --from ${QUICKSTART_JOB}${agents.firstReadyIsDefault ? '' : ` --agent ${agents.firstReady}`}${ctx.io.env.AGENTPICKS_REQUIRE_UPLOAD ? ' --no-upload' : ''}`,
       );
     }
   }
@@ -259,26 +260,34 @@ async function dockerChecks(
     timer = setTimeout(() => resolve(UNANSWERED), host.dockerDeadlineMs);
   });
   const ask = (args: string[]) => Promise.race([host.docker(args), deadline]);
-  const [version, info, context, inspect, agentImages, buildCache] =
-    await Promise.allSettled([
-      ask(['version', '--format', '{{.Server.Version}}']),
-      ask([
-        'info',
-        '--format',
-        '{{.Architecture}}\t{{.DockerRootDir}}\t{{.OperatingSystem}}\t{{.Name}}',
-      ]),
-      // The endpoint the client talks to, DOCKER_HOST included; the disk is this machine's only over a local socket.
-      ask(['context', 'inspect', '--format', '{{.Endpoints.docker.Host}}']),
-      ask([
-        'image',
-        'inspect',
-        '--format',
-        SANDBOX_IMAGE_FORMAT,
-        sandboxImageTag(RUNNER.version),
-      ]),
-      readAgentImages(ask),
-      readBuildCache(ask, ctx.io),
-    ]);
+  const [
+    version,
+    info,
+    context,
+    inspect,
+    sandboxBytes,
+    agentImages,
+    buildCache,
+  ] = await Promise.allSettled([
+    ask(['version', '--format', '{{.Server.Version}}']),
+    ask([
+      'info',
+      '--format',
+      '{{.Architecture}}\t{{.DockerRootDir}}\t{{.OperatingSystem}}\t{{.Name}}',
+    ]),
+    // The endpoint the client talks to, DOCKER_HOST included; the disk is this machine's only over a local socket.
+    ask(['context', 'inspect', '--format', '{{.Endpoints.docker.Host}}']),
+    ask([
+      'image',
+      'inspect',
+      '--format',
+      SANDBOX_IMAGE_FORMAT,
+      sandboxImageTag(RUNNER.version),
+    ]),
+    readUnpackedBytes(ask, sandboxImageTag(RUNNER.version)),
+    readAgentImages(ask),
+    readBuildCache(ask, ctx.io),
+  ]);
   clearTimeout(timer);
   if (version.status === 'rejected') {
     if (!(version.reason instanceof DockerRequiredError)) throw version.reason;
@@ -311,6 +320,8 @@ async function dockerChecks(
   const [architecture = '', rootDir = '', os = '', name = ''] =
     daemon.exitCode === 0 ? daemon.stdout.trim().split('\t') : [];
   const endpoint = answered(context);
+  const unpacked =
+    sandboxBytes.status === 'fulfilled' ? sandboxBytes.value : null;
   const dockerVersion = version.value.stdout.trim();
   // run reads Docker's architecture from docker info before anything starts, and refuses one it has no sandbox for.
   let platform: SandboxPlatform | null = null;
@@ -347,6 +358,7 @@ async function dockerChecks(
     sandboxImageCheck({
       platform,
       inspect: answered(inspect),
+      bytes: unpacked,
       invocation,
       pin: pinnedImage(ctx.dockerfileDir, ctx.io.readFile),
       recipeFor: (platform) =>
@@ -355,7 +367,7 @@ async function dockerChecks(
     }),
     ...agentImagesCheck(
       agentImages.status === 'fulfilled' ? agentImages.value : null,
-      sandboxImage(answered(inspect)),
+      sandboxImage(answered(inspect), unpacked),
       buildCache.status === 'fulfilled' ? buildCache.value : null,
       invocation,
     ),
@@ -408,12 +420,18 @@ function diskCheck(
  * Each supported agent on PATH, ready when `run` would accept its version, model and sign-in, by
  * the same checks `run` makes before its first container. The `--version` probes run at once with a
  * short timeout. One not ready is a warning while another is ready, and a failure when none is.
- * `firstReady` is the `--agent` name of the first one ready, in this order, or null when none is.
+ * `firstReady` is the `--agent` name of the first one ready, in this order, or null when none is;
+ * `firstReadyIsDefault`, whether `run --from` without --agent picks it too (firstReadyAgent): no agent before it had a
+ * version doctor couldn't read in time.
  */
 async function agentChecks(
   ctx: CliContext,
   host: DoctorHost,
-): Promise<{ checks: DoctorCheck[]; firstReady: string | null }> {
+): Promise<{
+  checks: DoctorCheck[];
+  firstReady: string | null;
+  firstReadyIsDefault: boolean;
+}> {
   const onPath = SELF_RUN_AGENTS.flatMap((agent) => {
     const path = ctx.io.which(agent.command);
     return path ? [{ agent, path }] : [];
@@ -429,6 +447,7 @@ async function agentChecks(
         },
       ],
       firstReady: null,
+      firstReadyIsDefault: false,
     };
   const versions = new Map(
     await Promise.all(
@@ -470,8 +489,11 @@ async function agentChecks(
       keys: providerKeys(agent, plan?.provider ?? null, io.env),
     };
   });
-  const firstReady =
-    found.find((f) => f.refusal === null)?.definition.aliases[0] ?? null;
+  const ready = found.findIndex((f) => f.refusal === null);
+  const firstReady = found[ready]?.definition.aliases[0] ?? null;
+  const firstReadyIsDefault = found
+    .slice(0, ready)
+    .every((f) => f.version !== null);
   const checks = found.map(
     ({
       definition,
@@ -521,7 +543,7 @@ async function agentChecks(
       };
     },
   );
-  return { checks, firstReady };
+  return { checks, firstReady, firstReadyIsDefault };
 }
 
 /**

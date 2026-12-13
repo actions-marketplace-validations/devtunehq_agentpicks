@@ -37,7 +37,42 @@ export function parseArgsError(
   );
 }
 
-/** `--from` names no public category. */
+/** The flags 0.16.0 renamed with no old name kept, by command: each old flag, its replacement and what that takes. */
+const RENAMED_FLAGS: Record<string, Record<string, [string, string]>> = {
+  run: { '--category': ['--from', '<common job>'] },
+  init: { '--category': ['--from', '<common job>'] },
+  push: { '--setup': ['--job', '<id>'] },
+  'agent-install': { '--setup': ['--job', '<file>'] },
+};
+
+/**
+ * Refuses a flag 0.16.0 renamed, before the command parses its arguments, with one line naming the flag that replaced
+ * it and the value given. `agent-install` passes `echo: false`, since it never echoes arguments: it names the value.
+ */
+export function refuseRenamedFlag(
+  argv: string[],
+  command: string,
+  echo = true,
+): void {
+  const renamed = RENAMED_FLAGS[command] ?? {};
+  const end = argv.indexOf('--');
+  const flags = end === -1 ? argv : argv.slice(0, end);
+  for (const [index, arg] of flags.entries()) {
+    const equals = arg.indexOf('=');
+    const flag = equals === -1 ? arg : arg.slice(0, equals);
+    const inline = equals === -1 ? undefined : arg.slice(equals + 1);
+    const replacement = renamed[flag];
+    if (!replacement) continue;
+    const [to, takes] = replacement;
+    const value = inline ?? flags[index + 1];
+    const given = echo && value && !value.startsWith('-') ? value : takes;
+    throw new UsageError(
+      `${flag} was renamed to ${to} in 0.16.0. Use ${to} ${given}.`,
+    );
+  }
+}
+
+/** `--from` names no common job. */
 export class UnknownCategoryError extends Error {
   override readonly name = 'UnknownCategoryError';
 }

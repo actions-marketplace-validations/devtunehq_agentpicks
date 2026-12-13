@@ -4,8 +4,9 @@
  * pick and the packages that show it, a use run's check, the agent's own words around the pick, the requests it
  * made outside package registries and model APIs, its tokens where the bundle proves the whole run's usage (per
  * model when the source names the model, or for Codex, the model it was asked for), the diffstat, and Next, when a failed
- * check or a 5xx status on an outside request points at what to look at. The flags print the whole diff, the transcript or the
- * request list instead, or the page as JSON. A prefix that names several runs lists them and exits 1.
+ * check, a check the agent edited or a 5xx status on an outside request points at what to look at or change. The flags
+ * print the whole diff, the transcript or the request list instead, or the page as JSON, with Next's lines as `next`. A
+ * prefix that names several runs lists them and exits 1.
  */
 
 import { basename, join, resolve } from 'node:path';
@@ -14,7 +15,11 @@ import { parseArgs } from 'node:util';
 import { z } from 'zod';
 
 import { shellArg } from '../assets/script';
-import { BUNDLE_PATHS } from '../bundle/schema';
+import { BUNDLE_PATHS, type BundleManifest } from '../bundle/schema';
+import {
+  defaultSuccessCheck,
+  SUCCESS_CHECK_VERSION,
+} from '../catalogue/success-checks';
 import type { LiveCall } from '../run/test-keys';
 import {
   bundleUsage,
@@ -38,6 +43,7 @@ import {
   DEFAULT_RUNS_DIR,
   durationWords,
   bundleResultRow,
+  fileList,
   oneLine,
   stackWords,
   type ResultRow,
@@ -107,7 +113,10 @@ export function inspectCommand(argv: string[], ctx: InspectContext): number {
     return 1;
   }
 
-  const { run, lines: requestList } = inspectRun(matches[0]!.bundle);
+  const { bundle, runId } = matches[0]!;
+  // The commands the page points at name the directory it was given, so they find the same run.
+  const inspect = `${invocation} inspect ${runId.slice(0, 8)}${given === undefined ? '' : ` ${shellArg(given)}`}`;
+  const { run, lines: requestList } = inspectRun(bundle, inspect);
   if (json) {
     ctx.out(jsonText(run, ctx.io.env));
     return 0;
@@ -120,7 +129,7 @@ export function inspectCommand(argv: string[], ctx: InspectContext): number {
   const lines =
     views.length > 0
       ? views.flatMap((view, i) => [...(i ? [''] : []), ...view])
-      : page(run, requestList, given, invocation);
+      : page(run, requestList, inspect);
   for (const line of lines) ctx.out(line);
   return 0;
 }
@@ -207,6 +216,11 @@ export interface InspectedRun {
       benign: boolean;
     }[];
   };
+  /**
+   * The page's Next lines: what the bundle points at to look at or change, each with the command to run or the change
+   * to make; empty when it points at nothing.
+   */
+  next: string[];
   /** `git diff --stat` of the agent's changes, empty when it changed nothing; null when the bundle has none. */
   diffstat: string | null;
   /** The diff of the agent's changes, empty when it changed nothing; null when the bundle has none. */
@@ -219,9 +233,13 @@ export interface InspectedRun {
 
 /**
  * Reads one bundle for inspect: the run as `--json` prints it, and its outside requests with method and status, which
- * only the lines show. A bundle agentpicks can't read stops it with why.
+ * only the lines show. `inspect` is the inspect command for the run, which its Next lines name. A bundle agentpicks
+ * can't read stops it with why.
  */
-export function inspectRun(dir: string): {
+export function inspectRun(
+  dir: string,
+  inspect: string,
+): {
   run: InspectedRun;
   lines: OutsideRequestLines;
 } {
@@ -246,7 +264,7 @@ export function inspectRun(dir: string): {
   );
   const earlyStop = artifactJson(artifact('earlystop.json'), earlyStopSchema);
   const stopped = earlyStop?.stopping === true || earlyStop?.killed === true;
-  const run: InspectedRun = {
+  const run: Omit<InspectedRun, 'next'> = {
     result,
     prompt: bundle.manifest.request.prompt,
     agentVersion: bundle.manifest.agent.version,
@@ -276,7 +294,13 @@ export function inspectRun(dir: string): {
     diffCut: artifact('diff-truncated.txt') !== undefined,
     usage: usageDetail(usage),
   };
-  return { run, lines };
+  return {
+    run: {
+      ...run,
+      next: nextLines(run, bundle.manifest, inspect),
+    },
+    lines,
+  };
 }
 
 /** The agent's messages that name the pick: its tool, or one of the packages that show it. */
@@ -314,13 +338,9 @@ function line(text: string, limit = 300): string {
 function page(
   run: InspectedRun,
   requests: OutsideRequestLines,
-  given: string | undefined,
-  invocation: string,
+  inspect: string,
 ): string[] {
   const { result } = run;
-  const id = result.runId.slice(0, 8);
-  // The commands it points at name the directory it was given, so they find the same run.
-  const inspect = `${invocation} inspect ${id}${given === undefined ? '' : ` ${shellArg(given)}`}`;
   const agent = result.agent ?? 'Unmeasured';
   const timing = [
     result.wallSec === null ? 'Unmeasured' : durationWords(result.wallSec),
@@ -425,7 +445,9 @@ function page(
     '',
     `Bundle    ${result.dir}`,
     `More      ${inspect} --diff, --transcript, --requests or --json`,
-    ...nextLines(run, inspect),
+    ...(run.next.length > 0
+      ? ['', 'Next', ...run.next.map((next) => `  ${next}`)]
+      : []),
   );
   return lines;
 }
@@ -451,19 +473,26 @@ function liveCallLines(calls: LiveCall[], inspect: string): string[] {
 }
 
 /**
- * The page's last lines when the bundle points at one thing to look at: the step a failed check failed on, then the
- * outside hosts whose requests got a 5xx status in the sandbox; none when it points at neither.
+ * What the bundle points at, each with what to run or change: the step a failed check failed on, the check files an
+ * agent changed under a check that reads check_edited, then the outside hosts whose requests got a 5xx status in the
+ * sandbox. `manifest` holds what the check ran and the stack whose own check it ran.
  */
-function nextLines(run: InspectedRun, inspect: string): string[] {
+function nextLines(
+  run: Omit<InspectedRun, 'next'>,
+  manifest: Pick<BundleManifest, 'check' | 'stack'>,
+  inspect: string,
+): string[] {
   const next = [];
   const { check } = run.result;
+  if (check?.status === 'check_edited')
+    next.push(editedCheckLine(check.editedFiles, manifest, inspect));
   if (check?.status === 'failed') {
     // The reason names the step that failed: "the build failed.", "your check command failed."
     const step = check.reason?.replace(/\.$/, '') ?? 'the check failed';
     const exit =
       run.checkExitCode === null ? '' : ` with exit code ${run.checkExitCode}`;
     next.push(
-      `  ${step[0]!.toUpperCase()}${step.slice(1)}${exit}. Run ${inspect} --diff to see what the agent changed.`,
+      `${step[0]!.toUpperCase()}${step.slice(1)}${exit}. Run ${inspect} --diff to see what the agent changed.`,
     );
   }
   const serverErrors = run.requestList.filter(
@@ -473,9 +502,67 @@ function nextLines(run: InspectedRun, inspect: string): string[] {
   const statuses = [...new Set(serverErrors.map(({ status }) => status))];
   if (hosts.length > 0)
     next.push(
-      `  Requests to ${hosts[0]}${hosts.length > 1 ? ` and ${hosts.length - 1} other host${hosts.length > 2 ? 's' : ''}` : ''} got ${statuses.join(' or ')} inside the sandbox. Run ${inspect} --requests to list them.`,
+      `Requests to ${hosts[0]}${hosts.length > 1 ? ` and ${hosts.length - 1} other host${hosts.length > 2 ? 's' : ''}` : ''} got ${statuses.join(' or ')} inside the sandbox. Run ${inspect} --requests to list them.`,
     );
-  return next.length > 0 ? ['', 'Next', ...next] : [];
+  return next;
+}
+
+/**
+ * The change to make for a check the agent edited. A check with the job's command and no default steps depends only on
+ * the files check.files lists, one with only default steps on none of them, and one with both on either. With both,
+ * the stack's own check under this runner's check version (`SUCCESS_CHECK_VERSION`) says which edited files it reads
+ * whole and which only some keys of, such as package.json's build scripts, and the rest are ones check.files lists;
+ * without that, each file gets both changes. The run records an edited file's path, not which of its keys changed,
+ * so a file the own check reads only keys of gets both changes, each under its condition. A bundle from before runs
+ * recorded the files names none.
+ */
+function editedCheckLine(
+  files: string[] | undefined,
+  { check, stack }: Pick<BundleManifest, 'check' | 'stack'>,
+  inspect: string,
+): string {
+  if (!files)
+    return `The agent changed a file the check depends on. Run ${inspect} --diff to see which.`;
+  const named = fileList(files);
+  const pronoun = (some: string[]) => (some.length === 1 ? 'it' : 'them');
+  const them = pronoun(files);
+  if (check?.source === 'custom')
+    return `The agent changed ${named}, which check.files lists. Remove ${them} from check.files and run again: your check can still read ${them}.`;
+  if (check?.source !== 'both')
+    return `The agent changed ${named}, which the test app's own check depends on. To measure such runs, set check.default to false and add a check.command.`;
+  const own =
+    check.version === SUCCESS_CHECK_VERSION && stack
+      ? defaultSuccessCheck(stack.slug)?.dependsOn
+      : undefined;
+  if (!own)
+    return `The agent changed ${named}. If check.files lists ${files.length === 1 ? 'it' : 'any of them'}, remove ${files.length === 1 ? 'it' : 'those'}: your check can still read ${them}. If the test app's own check depends on ${files.length === 1 ? 'it' : 'any of them'}, set check.default to false. Then run again.`;
+  // A file the own check reads whole, a file it reads only some keys of, and one it doesn't read.
+  const keysOf = (file: string) =>
+    own.filter(({ path }) => path === file).map(({ key }) => key);
+  const depended = files.filter((file) => keysOf(file).includes(undefined));
+  const keyed = files.filter(
+    (file) => keysOf(file).length > 0 && !depended.includes(file),
+  );
+  const listed = files.filter((file) => keysOf(file).length === 0);
+  return [
+    `The agent changed ${named}.`,
+    ...(listed.length > 0
+      ? [
+          `Remove ${fileList(listed)} from check.files: your check can still read ${pronoun(listed)}.`,
+        ]
+      : []),
+    ...(depended.length > 0
+      ? [
+          `The test app's own check depends on ${fileList(depended)}, so set check.default to false; if check.files lists ${pronoun(depended)} too, remove ${pronoun(depended)} there.`,
+        ]
+      : []),
+    // The run records which files changed, not which of a file's keys, so either change may be the one needed.
+    ...keyed.map(
+      (file) =>
+        `The test app's own check reads only ${fileList(keysOf(file).filter((key) => key !== undefined))} in ${file}: if the agent changed ${keysOf(file).length === 1 ? 'it' : 'any of them'}, set check.default to false, and if check.files lists ${file}, remove it there.`,
+    ),
+    'Then run again.',
+  ].join(' ');
 }
 
 /**

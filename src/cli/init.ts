@@ -11,7 +11,8 @@
  * `--competitors`, `--repo .` or `--stack`, `--agent`, `--runs`, `--name`, or `--job` for a job
  * line) taking keys, never list numbers, and a setup with a tool of your own is asked for its use request, drafted
  * offline from its add request and the tool (`--use`, or none), and then its check command (`--check`, or none) and, with a
- * command, the files it uses (`--check-files`, or none; off a terminal, none unless given): its value is read as the typed answer is, before anything
+ * command, the files it uses (`--check-files`, or none; off a terminal, none unless given; a typed answer listing a
+ * file agents often edit is asked again, `init-check.ts`): its value is read as the typed answer is, before anything
  * is listed, asked or drafted where no earlier answer is needed; a question a flag answers is
  * neither listed nor asked, and a value that doesn't read refuses, naming the flag. Off a terminal,
  * a question no flag answers takes its default under `--yes`, else refuses naming its flag (and
@@ -47,11 +48,11 @@ import {
   TEXT_PROBLEM_MESSAGES,
 } from '../setup/rules';
 import { SETUP_AGENTS, type SetupFile } from '../setup/schema';
-import { parseArgsError, UsageError } from './errors';
+import { parseArgsError, refuseRenamedFlag, UsageError } from './errors';
 import type { HostIo } from './host';
 import { draftedUseRequest, initAgain } from './init-again';
 import {
-  agentEditedFilesWarning,
+  askCheckFiles,
   checkFilesQuestion,
   checkQuestion,
   checkWithoutUse,
@@ -247,13 +248,8 @@ async function askUse(wizard: Wizard, file: SetupFile) {
     return;
   }
   // Off a terminal the files question is asked only through its flag, so a command alone writes as it did.
-  const files =
-    wizard.flags['check-files'] !== undefined || wizard.interactive
-      ? await ask(wizard, checkFilesQuestion(wizard))
-      : null;
+  const files = await askCheckFiles(wizard);
   file.check = { command, ...(files ? { files } : {}) };
-  const warning = agentEditedFilesWarning(files ?? undefined);
-  if (warning) proseOut(wizard.err, wizard.invocation, wizard.columns)(warning);
 }
 
 /**
@@ -287,6 +283,7 @@ function requestUseQuestion(
 }
 
 function parseInitArgs(argv: string[], env: HostIo['env']) {
+  refuseRenamedFlag(argv, 'init');
   let values;
   try {
     ({ values } = parseArgs({

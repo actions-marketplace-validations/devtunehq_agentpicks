@@ -1,5 +1,5 @@
 /**
- * ABOUTME: The `run`, `upload` and `cleanup` commands: `run` checks a setup and everything a run needs,
+ * ABOUTME: The `run`, `upload` and `cleanup` commands, and the run behind `try` (`try-command.ts`): `run` checks a setup and everything a run needs,
  * then tests the coding agent in fresh Docker containers, --concurrency at once (2 where Docker has room, else 1), writing a bundle per
  * completed run and uploading it unless --no-upload or there is no DevTune login here; with --json, every line goes to
  * standard error and one summary (`run-report.ts`) to standard output once the runs end; `upload` sends bundles written earlier; `cleanup`
@@ -77,7 +77,7 @@ import {
   nextStepLine,
 } from './run-outcome';
 import { runPool, uploadQueue, type QueuedUpload } from './run-pool';
-import type { RunProgress } from './run-progress';
+import { runProgress, type RunProgress } from './run-progress';
 import { runRenderer } from './run-render';
 import { runReport, type RunReport } from './run-report';
 import { runnableSetup } from './run-setup';
@@ -110,10 +110,19 @@ export async function runCommand(
   argv: string[],
   ctx: CliContext,
 ): Promise<number> {
-  const command = parseRunCommand(argv, {
-    picker: Boolean(ctx.interactive),
-    env: ctx.io.env,
-  });
+  return runOrTry(
+    parseRunCommand(argv, {
+      picker: Boolean(ctx.interactive),
+      env: ctx.io.env,
+    }),
+    ctx,
+  );
+}
+
+/** A parsed `run`, or `try`'s `run --from error-tracking` with `tried` set so its lines name `try`. */
+export type RunOrTry = ReturnType<typeof parseRunCommand> & { tried?: true };
+
+export async function runOrTry(command: RunOrTry, ctx: CliContext) {
   const flags = command.kind === 'category' ? command.args : command.flags;
   if (!flags.json) return runParsed(command, ctx);
   // Standard output holds only the summary, so there is no status line on it and no question.
@@ -132,7 +141,7 @@ export async function runCommand(
 }
 
 async function runParsed(
-  command: ReturnType<typeof parseRunCommand>,
+  command: RunOrTry,
   ctx: CliContext,
   report?: RunReport,
 ): Promise<number> {
@@ -155,9 +164,13 @@ async function runParsed(
       ctx.io.env,
       devtuneConfigured(ctx.io),
     );
+    // The command the user typed: `try`, or `run --from`.
+    const tries = command.tried
+      ? `${agentpicksInvocation(ctx.io.env)} try runs a common job`
+      : '--from tries a common job';
     if (flags.upload && ctx.io.env.AGENTPICKS_REQUIRE_UPLOAD)
       throw new UsageError(
-        `--from tries a common job on this machine and uploads nothing, and AGENTPICKS_REQUIRE_UPLOAD asks for an upload. ${keep}, then run that job. Or pass --no-upload.`,
+        `${tries} on this machine and uploads nothing, and AGENTPICKS_REQUIRE_UPLOAD asks for an upload. ${keep}, then run that job. Or pass --no-upload.`,
       );
     flags.upload = false;
     // A kept bundle of a template uploads under no setup, so a category run never suggests upload.
@@ -165,7 +178,7 @@ async function runParsed(
     return runPlan(plan, ctx, {
       verbose,
       chose,
-      kept: `--from tries a common job on this machine and uploads nothing. ${keep}.`,
+      kept: `${tries} on this machine and uploads nothing. ${keep}.`,
       report,
     });
   }
@@ -640,6 +653,7 @@ function keptLine(dir: string, env: CliContext['io']['env']): string {
 
 /**
  * `upload`'s bundles, each printed as it goes; with `report` (`upload --json`), each bundle's lines go to it instead.
+ * On a terminal without `report`, a status line shows each bundle while it uploads, cleared before its outcome prints.
  */
 export async function uploadBundles(
   { dir: given, verbose }: ReturnType<typeof parseUploadArgs>,
@@ -652,6 +666,8 @@ export async function uploadBundles(
   devtuneLogin(ctx.io);
   let target: DevtuneTarget | undefined;
   let uploaded = 0;
+  const status = report ? undefined : ctx.status;
+  const progress = status && runProgress({ out: ctx.out, status });
   for (const dir of dirs) {
     report?.start(dir);
     // One bundle that fails its checks is reported and skipped, so the rest of an --out directory still uploads.
@@ -687,7 +703,23 @@ export async function uploadBundles(
     }
     if (verbose) for (const line of describeBundle(bundle)) ctx.out(line);
     const local = verbose ? undefined : bundleSize(bundle);
-    const sent = await uploadPrinted(dir, target, shown, bundle, local);
+    progress?.stage(
+      `Uploading run ${bundle.manifest.runId.slice(0, 8)}${local ? ` (${local})` : ''}`,
+    );
+    const cleared = progress
+      ? {
+          ...shown,
+          out: (line: string) => (progress.stop(), shown.out(line)),
+          err: (line: string) => (progress.stop(), shown.err(line)),
+        }
+      : shown;
+    const sent = await uploadPrinted(
+      dir,
+      target,
+      cleared,
+      bundle,
+      local,
+    ).finally(() => progress?.stop());
     if (sent) report?.sent(sent);
     if (sent) uploaded++;
   }

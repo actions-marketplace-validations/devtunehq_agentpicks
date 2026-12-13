@@ -1,6 +1,6 @@
 /**
  * ABOUTME: The `agentpicks` command: reads the command name and hands the rest of the arguments to
- * that command's module (`run-command.ts` for `run`, `upload` and `cleanup`; `help.ts` holds what
+ * that command's module (`run-command.ts` for `try`, `run`, `upload` and `cleanup`; `help.ts` holds what
  * `--help`, each command's `--help` and `agentpicks` on its own print). Every line a command writes through
  * `ctx.out`, `ctx.err`, `ctx.ask` or `ctx.menu` passes through `printable` (terminal-text.ts) first, so container and DevTune text can't
  * drive the host's terminal, and under GitHub Actions through `inertWorkflowCommands`, so it can't drive the job.
@@ -28,6 +28,7 @@ import { cleanupCommand, runCommand } from './run-command';
 import type { StatusLine } from './run-progress';
 import { askLine } from './run-setup';
 import { inertWorkflowCommands, printable } from './terminal-text';
+import { tryCommand } from './try-command';
 import { uploadCommand } from './upload-command';
 import { schemaCommand, validateCommand } from './validate-command';
 import { logoutCommand, whoamiCommand } from './whoami-command';
@@ -146,6 +147,7 @@ export async function main(argv: string[], given: CliContext): Promise<number> {
     }
     if (command === 'init')
       return await initCommand(rest, { ...ctx, ask: ctx.ask ?? askLine });
+    if (command === 'try') return await tryCommand(rest, ctx);
     if (command === 'run') return await runCommand(rest, ctx);
     if (command === 'upload') return await uploadCommand(rest, ctx);
     if (command === 'open') return await openCommand(rest, ctx);

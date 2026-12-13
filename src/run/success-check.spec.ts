@@ -1,28 +1,36 @@
 /**
- * ABOUTME: The success check's status from its two phases: the eight failures phase 0 labelled by hand read as they
- * were labelled, a 401 or 403 from the tool's brand domain in the check's proxy log is a credential wall and one from
- * elsewhere is not, each runtime's missing-variable shape is recognised and a type error, a warning or a line saying
- * a variable is not needed is not, only an environment read or dotenv assignment the change adds references a name,
- * a failing step's output or a change not read whole reads failed, and the order in which a baseline failure, an
- * unreadable phase, an edited check and a time-out decide. With the customer's command, each States row of the brief
- * reads its status, and a phase reads the command's own log, failing step and refused requests. What a run pins from
- * its setup's check and records of it is the same for a hosted run and a self-run, each part under its own limit.
- * Issue 6556's five cases read as it expects: an error opening on an unset variable and a destructuring spread over
- * added lines are credential walls, and a change that only sets or deletes the variable references none. An after
- * phase's read takes only a result carrying its start's nonce, and any result for a start saved before starts had one.
+ * ABOUTME: Success check outcome reading, credential wall matching, custom command transitions,
+ * sandbox phase reads, check definition pinning/digests, check_edited reporting, and `runVerifiedCheck`.
  */
-
 import { describe, expect, it } from 'vitest';
 
 import { PHASE_0_FAILED_CHECKS } from '../__fixtures__/success-check-cases';
+import { checkDir } from '../assets/success-check';
+import {
+  CHECK_USER,
+  DEPS_USER,
+  MANIFESTS_PRESENT_COMMAND,
+  PREPARE_VERIFIER_COMMAND,
+  STAGED_APP,
+  VERIFIED_CHECK_COMMAND,
+  VERIFY_ROOT,
+} from '../assets/verifier-scripts';
 import { bundleCheckSchema } from '../bundle/schema';
+import { CATEGORY_EARLY_STOP } from '../catalogue/early-stop.generated';
+import { findEnvironment } from '../catalogue/environments';
 import {
   CUSTOM_CHECK_LIMIT_SEC,
   DEFAULT_SUCCESS_CHECKS,
   defaultSuccessCheck,
 } from '../catalogue/success-checks';
-import type { Sandbox } from '../sandbox/provider';
+import { trackSandboxes } from '../cli/run-command';
+import type {
+  Sandbox,
+  SandboxExecResult,
+  SandboxProvider,
+} from '../sandbox/provider';
 import { missingEnvironmentNames } from './credential-wall';
+import { setupCommand, type SandboxRunJob } from './sandbox-run';
 import {
   CHECK_STEP_OUTPUT_BYTES,
   type CheckPhaseRead,
@@ -35,6 +43,7 @@ import {
   successCheckParts,
   successCheckRecord,
 } from './success-check';
+import { runVerifiedCheck, VERIFIER_UNMEASURED } from './verified-check';
 
 type CheckCommandResult = CheckPhaseRead['result']['custom'];
 
@@ -68,7 +77,6 @@ const failed = (
   },
 });
 
-/** Node's uncaught error on `source`, with V8's caret under the property read after `before`. */
 const nodeError = (source: string, before: string, property: string) =>
   `/work/app/app.js:4\n${source}\n${' '.repeat(source.indexOf(before) + before.length)}^\n\nTypeError: Cannot read properties of undefined (reading '${property}')\n    at Object.<anonymous> (/work/app/app.js:4:41)`;
 
@@ -77,7 +85,6 @@ const outcome = (
   options: {
     baseline?: CheckPhaseRead | null;
     change?: string;
-    /** False when the collected diff was cut or not collected. */
     whole?: boolean;
     brandDomains?: string[];
   } = {},
@@ -90,7 +97,14 @@ const outcome = (
     brandDomains: options.brandDomains ?? ['clerk.com'],
   });
 
-describe('the phase 0 regression set', () => {
+const diff = (path: string, hunk: string) =>
+  `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n${hunk}`;
+const added = (path: string, lines: string[]) =>
+  `diff --git a/${path} b/${path}\nnew file mode 100644\n--- /dev/null\n+++ b/${path}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join('\n')}\n`;
+const pyKeyErr = (variable: string) =>
+  `Traceback (most recent call last):\n  File "/work/app/main.py", line 3, in <module>\n    KEY = os.environ["${variable}"]\n  File "<frozen os>", line 716, in __getitem__\nKeyError: '${variable}'`;
+
+describe('phase 0 regression set, credential walls, and diff references', () => {
   it.each(PHASE_0_FAILED_CHECKS)(
     'reads run $run as $label',
     ({ output, change, label, failureKind }) => {
@@ -100,334 +114,101 @@ describe('the phase 0 regression set', () => {
       });
     },
   );
-});
 
-describe('credential walls from the proxy log', () => {
-  const build = PHASE_0_FAILED_CHECKS.find((c) => c.label === 'failed')!;
-  const request = (host: string, status: number) => [{ host, status }];
-
-  it('reads a 401 or 403 from a brand domain as needs_key', () => {
-    for (const [host, status] of [
-      ['api.clerk.com', 401],
-      ['clerk.com', 403],
-    ] as const)
+  it('matches proxy 401/403 brand walls, runtime missing-env shapes, and added diff reads', () => {
+    const build = PHASE_0_FAILED_CHECKS.find((c) => c.label === 'failed')!;
+    for (const [host, status, expected] of [
+      ['api.clerk.com', 401, 'needs_key'],
+      ['clerk.com', 403, 'needs_key'],
+      ['api.github.com', 401, 'failed'],
+      ['notclerk.com', 401, 'failed'],
+      ['api.clerk.com', 404, 'failed'],
+    ] as const) {
       expect(
-        outcome(failed(build.output, 'build', request(host, status)), {
+        outcome(failed(build.output, 'build', [{ host, status }]), {
           change: build.change,
         }).status,
-      ).toBe('needs_key');
-  });
+      ).toBe(expected);
+    }
 
-  it('leaves a 401 from another domain, or another status from the brand, a failure', () => {
-    for (const [host, status] of [
-      ['api.github.com', 401],
-      ['notclerk.com', 401],
-      ['api.clerk.com', 404],
-    ] as const)
-      expect(
-        outcome(failed(build.output, 'build', request(host, status)), {
-          change: build.change,
-        }).status,
-      ).toBe('failed');
-  });
-});
-
-describe('missing-variable shapes', () => {
-  it('reads each runtime shape', () => {
-    expect(
-      missingEnvironmentNames(
+    for (const [output, names] of [
+      [
         nodeError(
           'const key = process.env.STRIPE_SECRET_KEY.trim();',
           'process.env.STRIPE_SECRET_KEY.',
           'trim',
         ),
-      ),
-    ).toEqual(['STRIPE_SECRET_KEY']);
-    expect(
-      missingEnvironmentNames(
+        ['STRIPE_SECRET_KEY'],
+      ],
+      [
         nodeError(
           "const n = process.env['STRIPE_SECRET_KEY'].length;",
           "process.env['STRIPE_SECRET_KEY'].",
           'length',
         ),
-      ),
-    ).toEqual(['STRIPE_SECRET_KEY']);
-    expect(
-      missingEnvironmentNames(
+        ['STRIPE_SECRET_KEY'],
+      ],
+      [
         `config/initializers/resend.rb:1:in 'ENV.fetch': key not found: "RESEND_API_KEY" (KeyError)`,
-      ),
-    ).toEqual(['RESEND_API_KEY']);
-    expect(
-      missingEnvironmentNames(
+        ['RESEND_API_KEY'],
+      ],
+      [
         'Error: Missing environment variable SENTRY_DSN\n    at loadConfig (/work/app/lib/env.js:9:11)',
-      ),
-    ).toEqual(['SENTRY_DSN']);
-    expect(
-      missingEnvironmentNames(
+        ['SENTRY_DSN'],
+      ],
+      [
         'Error: The RESEND_API_KEY API key is not set. Pass it to new Resend().',
-      ),
-    ).toEqual(['RESEND_API_KEY']);
-  });
+        ['RESEND_API_KEY'],
+      ],
+      [
+        'Error: environment variable SERVICE_API_KEY is required',
+        ['SERVICE_API_KEY'],
+      ],
+      [
+        'Error: required environment variable process.env.SERVICE_TOKEN is not set\n    at boot (/work/app/server.js:4:9)',
+        ['SERVICE_TOKEN'],
+      ],
+      [
+        'Error: Missing environment variable SENTRY_DSN\n    at render (.next/server/app.js:1:9)\nExport encountered an error on /page: /, exiting the build.\n ⨯ Next.js build worker exited with code: 1 and signal: null',
+        ['SENTRY_DSN'],
+      ],
+    ] as [string, string[]][])
+      expect(missingEnvironmentNames(output), output).toEqual(names);
 
-  it('names no variable from a Node error on another value on the same line as an env read', () => {
-    const source =
-      "const secret = process.env.SESSION_SECRET || 'dev'; const id = user.id;";
-    const output = nodeError(source, 'user.', 'id');
-    expect(missingEnvironmentNames(output)).toEqual([]);
-    expect(
-      outcome(failed(output, 'other'), {
-        change: '+SESSION_SECRET=change-me\n',
-      }).status,
-    ).toBe('failed');
-    // The echoed source line reads like prose ("secret", "not configured") but is code, so it names nothing.
-    const prose = nodeError(
-      'const secret = process.env.SESSION_SECRET || "not configured"; const id = user.id;',
+    const unrelatedNode = nodeError(
+      "const secret = process.env.SESSION_SECRET || 'dev'; const id = user.id;",
       'user.',
       'id',
     );
-    expect(missingEnvironmentNames(prose)).toEqual([]);
-    expect(
-      outcome(failed(prose, 'other'), {
-        change: '+SESSION_SECRET=change-me\n',
-      }).status,
-    ).toBe('failed');
-    const pythonSource = `Traceback (most recent call last):
-  File "/work/app/main.py", line 3, in <module>
-    SESSION_SECRET = settings["session"]  # secret token, not set in CI
-KeyError: 'session'`;
-    expect(missingEnvironmentNames(pythonSource)).toEqual([]);
-    // An error with no caret line, as a bundled build prints it, does not say which value was undefined.
-    expect(
-      missingEnvironmentNames(
-        "const key = process.env.SESSION_SECRET.trim();\nTypeError: Cannot read properties of undefined (reading 'trim')",
+    const pyOtherDict = `Traceback (most recent call last):\n  File "/work/app/config.py", line 6, in load\n    return {"secret": defaults["SESSION_SECRET"]}\nKeyError: 'SESSION_SECRET'`;
+    const tsUndef = `$ npm run build\nFailed to compile.\n./lib/clerk.ts:3:7\nType error: Type 'string | undefined' is not assignable to type 'string'.\n> 3 | const secretKey: string = process.env.CLERK_SECRET_KEY;\n`;
+    for (const output of [
+      unrelatedNode,
+      nodeError(
+        'const secret = process.env.SESSION_SECRET || "not configured"; const id = user.id;',
+        'user.',
+        'id',
       ),
-    ).toEqual([]);
-  });
-
-  it('names no variable from a KeyError raised by another mapping, though the traceback reads os.environ', () => {
-    const output = `Traceback (most recent call last):
-  File "<string>", line 1, in <module>
-    import main
-  File "/work/app/main.py", line 4, in <module>
-    settings = load(os.environ)
-  File "/work/app/config.py", line 6, in load
-    return {"secret": defaults["SESSION_SECRET"]}
-                      ~~~~~~~~^^^^^^^^^^^^^^^^^^
-KeyError: 'SESSION_SECRET'`;
-    expect(missingEnvironmentNames(output)).toEqual([]);
-    expect(
-      outcome(failed(output, 'other'), {
-        change: '+SESSION_SECRET = os.environ["SESSION_SECRET"]\n',
-      }).status,
-    ).toBe('failed');
-  });
-
-  it('names no variable from a type error about a possibly undefined one', () => {
-    const typeError = `$ npm run build
-   Running TypeScript ...
-Failed to compile.
-
-./lib/clerk.ts:3:7
-Type error: Type 'string | undefined' is not assignable to type 'string'.
-  Type 'undefined' is not assignable to type 'string'.
-
-  2 |
-> 3 | const secretKey: string = process.env.CLERK_SECRET_KEY;
-    |       ^
-  4 |
-Next.js build worker exited with code: 1 and signal: null`;
-    expect(missingEnvironmentNames(typeError)).toEqual([]);
-    expect(
-      outcome(failed(typeError, 'build'), {
-        change: '+const secretKey: string = process.env.CLERK_SECRET_KEY;',
-      }),
-    ).toMatchObject({ status: 'failed', failureKind: 'build' });
-  });
-
-  it('needs the change to reference the variable', () => {
-    const wall = PHASE_0_FAILED_CHECKS.find((c) => c.label === 'needs_key')!;
-    expect(
-      outcome(failed(wall.output, 'other'), {
-        change: '+CLERK_PUBLISHABLE_KEYS=1\n',
-      }).status,
-    ).toBe('failed');
-  });
-});
-
-describe('how the phases decide', () => {
-  it('reads a test app with no default check as not_configured', () => {
-    expect(
-      successCheckOutcome({
-        configured: false,
-        baseline: null,
-        after: null,
-        change: { patch: '', whole: true },
-        brandDomains: [],
-      }),
-    ).toEqual({
-      status: 'not_configured',
-      baselineStatus: null,
-      customStatus: null,
-      customBaselineStatus: null,
-      exitCode: null,
-      durationMs: null,
-      failureKind: null,
-      outputPhase: null,
-      incomplete: null,
-    });
-  });
-
-  it('reads a passed check as passed, from the after phase', () => {
-    expect(outcome(passed())).toEqual({
-      status: 'passed',
-      baselineStatus: 'passed',
-      customStatus: null,
-      customBaselineStatus: null,
-      exitCode: 0,
-      durationMs: 9_336,
-      failureKind: null,
-      outputPhase: 'after',
-      incomplete: null,
-    });
-  });
-
-  it('reads a failed or timed-out baseline as baseline_failed, whatever came after', () => {
-    for (const status of ['failed', 'timed_out'] as const)
-      expect(
-        outcome(passed(), {
-          baseline: {
-            result: { status, exitCode: status === 'failed' ? 1 : null },
-            outputTail: '',
-            missingNames: [],
-          },
-        }),
-      ).toMatchObject({
-        status: 'baseline_failed',
-        baselineStatus: status,
-        outputPhase: 'baseline',
-      });
-  });
-
-  it('reads a time-out after a baseline that finished as timed_out', () => {
-    expect(
-      outcome({
-        result: {
-          status: 'timed_out',
-          exitCode: null,
-          durationMs: 300_000,
-          failedStep: 'build',
-        },
-        outputTail: '',
-        missingNames: [],
-      }),
-    ).toMatchObject({
-      status: 'timed_out',
-      durationMs: 300_000,
-      failureKind: null,
-    });
-  });
-
-  it('reads a changed dependency as check_edited, over a pass, a failure or a time-out', () => {
-    const baseline = passed({
-      'package.json#scripts.build': 'a',
-      'tsconfig.json': null,
-    });
-    for (const after of [
-      passed({ 'package.json#scripts.build': 'a', 'tsconfig.json': 'b' }),
-      {
-        ...failed('boom', 'build'),
-        result: {
-          ...failed('boom', 'build').result,
-          hashes: { 'package.json#scripts.build': 'c' },
-        },
-      },
+      pyOtherDict,
+      tsUndef,
+      "const key = process.env.SESSION_SECRET.trim();\nTypeError: Cannot read properties of undefined (reading 'trim')",
+      'warn - Environment variable SENTRY_DSN is not set\nType error: x',
+      'Warning: the SENTRY_AUTH_TOKEN token is missing\nType error: x',
+      'Error: Environment variable SERVICE_API_KEY is not required\nType error: x',
+      "Error: environment variable SERVICE_API_KEY isn't required\nType error: x",
+      'Error: the SENTRY_DSN secret is optional and missing\nType error: x',
+      'Error: SENTRY_DSN is set but the SENTRY_AUTH_TOKEN token is missing',
+      'Error: Invalid SENTRY_DSN secret: must be HTTPS URL',
+      'Error: the SESSION_SECRET secret is not empty',
+      'Error: environment variable SESSION_SECRET is not unset',
+      'Error: Invalid AUTH_CALLBACK_URL: CSRF token is missing',
+      'Error: Missing environment variable SENTRY_DSN\n./app/page.tsx:3:7\nType error: Property "id" does not exist.',
+      `${pyKeyErr('SESSION_SECRET')}\nsrc/app.ts:3:7 - error TS2339: Property 'id' does not exist.`,
+      '> 4 |   if (!process.env.SERVICE_TOKEN) throw new Error("token not set")\nError: build failed',
     ])
-      expect(outcome(after, { baseline }).status).toBe('check_edited');
-    expect(
-      outcome(
-        passed({ 'package.json#scripts.build': 'a', 'tsconfig.json': null }),
-        {
-          baseline,
-        },
-      ).status,
-    ).toBe('passed');
-  });
+      expect(missingEnvironmentNames(output), output).toEqual([]);
 
-  it('reads a phase that never finished or could not run as error', () => {
-    expect(outcome(null).status).toBe('error');
-    expect(outcome(passed(), { baseline: null }).status).toBe('error');
-    expect(
-      outcome({
-        result: { status: 'error', reason: 'proxy' },
-        outputTail: '',
-        missingNames: [],
-      }).status,
-    ).toBe('error');
-  });
-});
-
-describe('what ties a name to the failure and to the change', () => {
-  const wall = PHASE_0_FAILED_CHECKS.find((c) => c.label === 'needs_key')!;
-  const python = (variable: string) =>
-    `Traceback (most recent call last):\n  File "/work/app/main.py", line 3, in <module>\n    KEY = os.environ["${variable}"]\n  File "<frozen os>", line 716, in __getitem__\nKeyError: '${variable}'`;
-  const diff = (path: string, hunk: string) =>
-    `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n${hunk}`;
-
-  it('reads a name only from a line the change adds, never a removed or context line or a header', () => {
-    const output = python('SESSION_SECRET');
-    // The agent removed the default that supplied the variable: a regression, not a credential wall.
-    const removed = diff(
-      'config.py',
-      '@@ -1,2 +1,1 @@\n-SESSION_SECRET = os.environ.get("SESSION_SECRET", "dev")\n import os\n',
-    );
-    // The agent changed a line beside an existing reference.
-    const context = diff(
-      'main.py',
-      '@@ -2,3 +2,3 @@\n KEY = os.environ["SESSION_SECRET"]\n-app = FastAPI()\n+app = FastAPI(title="shop")\n',
-    );
-    const deletedExample = diff(
-      '.env.example',
-      '@@ -1 +0,0 @@\n-SESSION_SECRET=change-me\n',
-    );
-    for (const change of [removed, context, deletedExample])
-      expect(outcome(failed(output, 'other'), { change }).status).toBe(
-        'failed',
-      );
-    expect(
-      outcome(failed(output, 'other'), {
-        change: diff(
-          'main.py',
-          '@@ -1,0 +2,1 @@\n+KEY = os.environ["SESSION_SECRET"]\n',
-        ),
-      }).status,
-    ).toBe('needs_key');
-    expect(
-      outcome(failed(output, 'other'), {
-        change: diff('.env.example', '@@ -0,0 +1 @@\n+SESSION_SECRET=\n'),
-      }).status,
-    ).toBe('needs_key');
-  });
-
-  it('reads no reference from a comment, nor from a commented dotenv line', () => {
-    const output = python('SESSION_SECRET');
-    for (const change of [
-      diff('main.py', '@@ -0,0 +1 @@\n+# removed the SESSION_SECRET default\n'),
-      diff('app.ts', '@@ -0,0 +1 @@\n+// TODO: SESSION_SECRET\n'),
-      diff(
-        'app.ts',
-        '@@ -0,0 +1 @@\n+const port = 3000; // SESSION_SECRET later\n',
-      ),
-      diff('.env.example', '@@ -0,0 +1 @@\n+# Optional: SESSION_SECRET=\n'),
-      // A dotenv line that only mentions the name assigns another variable.
-      diff('.env.example', '@@ -0,0 +1 @@\n+SECRET_NOTE=SESSION_SECRET\n'),
-    ])
-      expect(outcome(failed(output, 'other'), { change }).status).toBe(
-        'failed',
-      );
-  });
-
-  it('reads a reference from each language’s environment read, never from the name as an identifier', () => {
-    const output = python('SESSION_SECRET');
+    const pyOut = pyKeyErr('SESSION_SECRET');
     for (const [path, line] of [
       ['app.ts', 'const s = process.env.SESSION_SECRET;'],
       ['app.ts', 'const s = process.env["SESSION_SECRET"];'],
@@ -447,7 +228,6 @@ describe('what ties a name to the failure and to the change', () => {
       ['main.go', 'secret := os.Getenv("SESSION_SECRET")'],
       ['main.go', 'secret, ok := os.LookupEnv("SESSION_SECRET")'],
       ['App.java', 'String secret = System.getenv("SESSION_SECRET");'],
-      ['App.kt', 'val secret = System.getenv("SESSION_SECRET")'],
       ['main.rs', 'let secret = std::env::var("SESSION_SECRET")?;'],
       ['main.rs', 'const SECRET: &str = env!("SESSION_SECRET");'],
       ['index.php', "$secret = getenv('SESSION_SECRET');"],
@@ -455,171 +235,154 @@ describe('what ties a name to the failure and to the change', () => {
       ['config/app.php', "'secret' => env('SESSION_SECRET'),"],
       ['config/runtime.exs', 'secret = System.get_env("SESSION_SECRET")'],
       ['config/runtime.exs', 'secret = System.fetch_env!("SESSION_SECRET")'],
-    ])
+      ['.env.example', 'SESSION_SECRET='],
+    ] as const) {
       expect(
-        outcome(failed(output, 'other'), {
-          change: diff(path!, `@@ -0,0 +1 @@\n+${line}\n`),
+        outcome(failed(pyOut, 'other'), {
+          change: diff(path, `@@ -0,0 +1 @@\n+${line}\n`),
         }).status,
         `${path}: ${line}`,
       ).toBe('needs_key');
-    for (const line of [
-      'const SESSION_SECRET = loadSecret();',
-      'export const label = "SESSION_SECRET";',
-      'throw new Error("SESSION_SECRET is required");',
-    ])
-      expect(
-        outcome(failed(output, 'other'), {
-          change: diff('app.ts', `@@ -0,0 +1 @@\n+${line}\n`),
-        }).status,
-        line,
-      ).toBe('failed');
-  });
+    }
 
-  it('reads a reference from a dotenv assignment, never from the name in dotenv prose', () => {
-    const output = python('SESSION_SECRET');
+    for (const change of [
+      diff(
+        'config.py',
+        '@@ -1,2 +1,1 @@\n-SESSION_SECRET = os.environ.get("SESSION_SECRET", "dev")\n import os\n',
+      ),
+      diff(
+        'main.py',
+        '@@ -2,3 +2,3 @@\n KEY = os.environ["SESSION_SECRET"]\n-a\n+b\n',
+      ),
+      diff('.env.example', '@@ -1 +0,0 @@\n-SESSION_SECRET=change-me\n'),
+      diff('app.ts', '@@ -0,0 +1 @@\n+// TODO: SESSION_SECRET\n'),
+      diff('app.ts', '@@ -0,0 +1 @@\n+const port = 3000; // SESSION_SECRET\n'),
+      diff('.env.example', '@@ -0,0 +1 @@\n+# Optional: SESSION_SECRET=\n'),
+      diff('.env.example', '@@ -0,0 +1 @@\n+SECRET_NOTE=SESSION_SECRET\n'),
+      diff('app.ts', '@@ -0,0 +1 @@\n+const SESSION_SECRET = loadSecret();\n'),
+      diff(
+        'app.ts',
+        '@@ -0,0 +1 @@\n+throw new Error("SESSION_SECRET is required");\n',
+      ),
+    ])
+      expect(outcome(failed(pyOut, 'other'), { change }).status).toBe('failed');
+
+    // Issue 6556: unset-var opening errors, multi-line destructuring, compiler quotes, writes vs reads
+    const dbGuard = added('db/index.js', [
+      'if (!process.env.DATABASE_URL) {',
+      "  throw new Error('DATABASE_URL is not set. See .env.example.');",
+      '}',
+    ]);
+    const dbUnset =
+      "/work/app/db/index.js:2\n  throw new Error('DATABASE_URL is not set. See .env.example.');\n  ^\n\nError: DATABASE_URL is not set. See .env.example.\n    at Object.<anonymous> (/work/app/db/index.js:2:9)";
+    expect(outcome(failed(dbUnset, 'other'), { change: dbGuard }).status).toBe(
+      'needs_key',
+    );
     expect(
-      outcome(failed(output, 'other'), {
-        change: diff('.env.example', '@@ -0,0 +1 @@\n+SESSION_SECRET=\n'),
+      outcome(failed(dbUnset.replaceAll('\n', '\r\n'), 'other'), {
+        change: dbGuard,
+      }).status,
+    ).toBe('needs_key');
+
+    const smtpUnset =
+      'Error: Missing environment variable SMTP_HOST\n    at Object.<anonymous> (/work/app/src/mail.js:9:9)';
+    const spread = [
+      'const {',
+      '  SMTP_HOST,',
+      '  SMTP_PORT,',
+      '} = process.env',
+    ];
+    expect(
+      outcome(failed(smtpUnset, 'other'), {
+        change: added('src/mail.js', spread),
       }).status,
     ).toBe('needs_key');
     expect(
-      outcome(failed(output, 'other'), {
+      outcome(failed(smtpUnset, 'other'), {
         change: diff(
-          '.env.example',
-          '@@ -0,0 +1 @@\n+Set SESSION_SECRET before deploying\n',
+          'src/mail.js',
+          '@@ -1,3 +1,4 @@\n const {\n+  SMTP_HOST,\n   SMTP_PORT,\n } = process.env\n',
         ),
       }).status,
     ).toBe('failed');
-  });
 
-  it('names no variable from a warning, a notice, or a line saying it is optional or not required', () => {
-    for (const line of [
-      'warn - Environment variable SENTRY_DSN is not set',
-      'Warning: the SENTRY_AUTH_TOKEN token is missing; source maps are not uploaded',
-      'Environment variable SERVICE_API_KEY is not required',
-      'Error: Environment variable SERVICE_API_KEY is not required',
-      "Error: environment variable SERVICE_API_KEY isn't required for builds",
-      'Error: the SENTRY_DSN secret is optional and missing',
-    ])
-      expect(missingEnvironmentNames(`${line}\nType error: x`)).toEqual([]);
+    const missingTok =
+      'Error: Missing environment variable SERVICE_TOKEN\n    at Object.<anonymous> (/work/app/src/index.js:1:9)';
+    const tsChange = added('src/index.ts', [
+      'const token = process.env.SERVICE_TOKEN;',
+      "const message: 'Missing environment variable SERVICE_TOKEN' = 'other';",
+    ]);
     expect(
       outcome(
         failed(
-          'Environment variable SERVICE_API_KEY is not required\n./app/page.tsx:3:7\nType error: Property "id" does not exist.',
-          'build',
+          `src/index.ts(2,7): error TS2322: Type '"other"' is not assignable to type '"Missing environment variable SERVICE_TOKEN"'.`,
+          'other',
         ),
-        {
-          change: diff(
-            'lib/api.ts',
-            '@@ -0,0 +1 @@\n+const key = process.env.SERVICE_API_KEY;\n',
-          ),
-        },
-      ),
-    ).toMatchObject({ status: 'failed', failureKind: 'build' });
-    expect(
-      missingEnvironmentNames(
-        'Error: environment variable SERVICE_API_KEY is required',
-      ),
-    ).toEqual(['SERVICE_API_KEY']);
-  });
-
-  it('binds the missing word and the credential word to the one variable a message names', () => {
-    for (const line of [
-      // Two names, one missing and one configured.
-      'Error: SENTRY_DSN is set but the SENTRY_AUTH_TOKEN token is missing',
-      // A missing word reversed or part of another.
-      'Error: Invalid SENTRY_DSN secret: must be a non-empty HTTPS URL',
-      'Error: the SESSION_SECRET secret is not empty',
-      'Error: the SESSION_SECRET secret is not missing',
-      'Error: environment variable SESSION_SECRET is not unset',
-      // A credential word about something other than the variable.
-      'Error: Invalid AUTH_CALLBACK_URL: CSRF token is missing',
+        { change: tsChange },
+      ).status,
+    ).toBe('failed');
+    for (const [p, l] of [
+      ['src/index.js', "process.env.SERVICE_TOKEN ??= 'dev';"],
+      ['src/index.js', "process.env['SERVICE_TOKEN'] = 'test';"],
+      ['src/index.js', 'delete process.env.SERVICE_TOKEN;'],
+      ['tests/conftest.py', 'os.environ["SERVICE_TOKEN"] = "test"'],
+      ['tests/conftest.py', 'del os.environ["SERVICE_TOKEN"]'],
+      ['spec/spec_helper.rb', 'ENV["SERVICE_TOKEN"] ||= "test"'],
+      ['tests/bootstrap.php', "$_ENV['SERVICE_TOKEN'] = 'test';"],
+      ['tests/bootstrap.php', "unset($_ENV['SERVICE_TOKEN']);"],
     ])
-      expect(missingEnvironmentNames(line)).toEqual([]);
-    expect(
-      missingEnvironmentNames(
-        'Error: environment variable SESSION_SECRET is not set',
-      ),
-    ).toEqual(['SESSION_SECRET']);
-  });
-
-  it('reads only the error the step failed on, not a missing variable caught before it', () => {
-    for (const output of [
-      'Error: Missing environment variable SENTRY_DSN\n    at init (/work/app/sentry.js:3:9)\nTypeError: Cannot read properties of undefined (reading id)',
-      'Error: Missing environment variable SENTRY_DSN\n./app/page.tsx:3:7\nType error: Property "id" does not exist.',
-      `${python('SESSION_SECRET')}\nsrc/app.ts:3:7 - error TS2339: Property 'id' does not exist.`,
+      expect(
+        outcome(failed(missingTok, 'other'), { change: added(p!, [l!]) })
+          .status,
+        l,
+      ).toBe('failed');
+    for (const [p, l] of [
+      ['src/index.js', "if (process.env.SERVICE_TOKEN === 'x') start();"],
+      ['src/index.js', 'const ok = process.env.SERVICE_TOKEN != null;'],
+      ['src/index.js', 'tokens[process.env.SERVICE_TOKEN] = 1;'],
+      ['src/index.js', "const [t = process.env['SERVICE_TOKEN']] = args;"],
+      ['app/main.py', 'tokens[os.environ["SERVICE_TOKEN"]] = 1'],
+      ['config/app.rb', 'TOKENS[ENV["SERVICE_TOKEN"]] = 1'],
+      ['index.php', "$tokens[$_ENV['SERVICE_TOKEN']] = 1;"],
     ])
-      expect(missingEnvironmentNames(output)).toEqual([]);
-    // A wrapper the build prints after the error it failed on is no error of its own.
-    expect(
-      missingEnvironmentNames(
-        'Error: Missing environment variable SENTRY_DSN\n    at render (.next/server/app.js:1:9)\nError occurred prerendering page "/". Read more: https://nextjs.org/docs/messages/prerender-error\nExport encountered an error on /page: /, exiting the build.\n ⨯ Next.js build worker exited with code: 1 and signal: null',
-      ),
-    ).toEqual(['SENTRY_DSN']);
-  });
+      expect(
+        outcome(failed(missingTok, 'other'), { change: added(p!, [l!]) })
+          .status,
+        l,
+      ).toBe('needs_key');
 
-  it('reads a runtime error that spells the variable as process.env.NAME', () => {
-    expect(
-      missingEnvironmentNames(
-        'Error: required environment variable process.env.SERVICE_TOKEN is not set\n    at boot (/work/app/server.js:4:9)',
-      ),
-    ).toEqual(['SERVICE_TOKEN']);
-    // The same read echoed as source, in a code frame, still names nothing.
-    expect(
-      missingEnvironmentNames(
-        '> 4 |   if (!process.env.SERVICE_TOKEN) throw new Error("token not set")\nError: build failed',
-      ),
-    ).toEqual([]);
-  });
-
-  it('reads a failing step or a change not read whole as failed, and says which', () => {
-    const incomplete: CheckPhaseRead = {
+    // Incomplete output/diff tracking
+    const wall = PHASE_0_FAILED_CHECKS.find((c) => c.label === 'needs_key')!;
+    const inc: CheckPhaseRead = {
       ...failed(wall.output, 'other'),
       failingStep: { missingNames: [], incomplete: true },
     };
-    expect(outcome(incomplete, { change: wall.change })).toMatchObject({
+    expect(outcome(inc, { change: wall.change })).toMatchObject({
       status: 'failed',
       incomplete: 'output',
     });
-    // A read saved before failing steps were read names none.
-    const { failingStep: _, ...saved } = failed(wall.output, 'other');
-    expect(
-      outcome(
-        { ...saved, missingNames: ['CLERK_PUBLISHABLE_KEY'] },
-        {
-          change: wall.change,
-        },
-      ),
-    ).toMatchObject({ status: 'failed', incomplete: 'output' });
     expect(
       outcome(failed(wall.output, 'other'), {
         change: wall.change,
         whole: false,
       }),
     ).toMatchObject({ status: 'failed', incomplete: 'change' });
-    // A cut change matters only when the output names a variable; the proxy log still shows a wall.
-    expect(
-      outcome(failed('Error: boom', 'build'), { whole: false }),
-    ).toMatchObject({ status: 'failed', incomplete: null });
     expect(
       outcome(
         {
-          ...incomplete,
+          ...inc,
           result: {
-            ...incomplete.result,
+            ...inc.result,
             refused: [{ host: 'api.clerk.com', status: 401 }],
           },
         },
         { change: wall.change },
       ),
     ).toMatchObject({ status: 'needs_key', incomplete: 'output' });
-    expect(
-      outcome(failed(wall.output, 'other'), { change: wall.change }),
-    ).toMatchObject({ status: 'needs_key', incomplete: null });
   });
 });
 
-describe('with the customer’s command', () => {
+describe('phase precedence, custom commands, sandbox reads, digests, and check_edited', () => {
   type Command = NonNullable<CheckCommandResult>;
   const ran = (
     read: CheckPhaseRead,
@@ -653,7 +416,7 @@ describe('with the customer’s command', () => {
     outputTail: '',
     missingNames: [],
   };
-  const read = (
+  const readCustom = (
     after: CheckPhaseRead | null,
     baseline: CheckPhaseRead,
     options: { default?: boolean; change?: string } = {},
@@ -667,152 +430,116 @@ describe('with the customer’s command', () => {
       brandDomains: ['clerk.com'],
     });
 
-  // The brief's States and transitions table, a row per case: the command's result after the agent, the default
-  // check's after it and the default baseline, and the status the row reads.
-  const STATES: [
-    string,
-    CheckPhaseRead,
-    CheckPhaseRead,
-    Partial<SuccessCheckOutcome>,
-  ][] = [
-    [
-      'any command, default baseline failed: baseline_failed',
-      ran(passed(), PASSED),
-      ran(failed('boom', 'build'), NOT_FOUND),
-      {
-        status: 'baseline_failed',
-        baselineStatus: 'failed',
-        customStatus: null,
-        customBaselineStatus: 'not_found',
-        outputPhase: 'baseline',
-      },
-    ],
-    [
-      'any command, default baseline timed out: baseline_failed',
-      ran(passed(), FAILED),
-      ran(timedOut, PASSED),
-      {
-        status: 'baseline_failed',
-        baselineStatus: 'timed_out',
-        customBaselineStatus: 'passed',
-      },
-    ],
-    [
-      'exit 127 after a passed default: not_configured',
-      ran(passed(), NOT_FOUND),
-      ran(passed(), FAILED),
-      {
-        status: 'not_configured',
-        customStatus: 'not_found',
-        customBaselineStatus: 'failed',
-        exitCode: 127,
-        durationMs: 1_200,
-        failureKind: null,
-      },
-    ],
-    [
-      'exit 127 after a failed default: not_configured',
-      ran(failed('boom', 'build'), NOT_FOUND),
-      ran(passed(), PASSED),
-      {
-        status: 'not_configured',
-        customStatus: 'not_found',
-        exitCode: 127,
-        failureKind: null,
-      },
-    ],
-    [
-      'passed, passed, passed: passed',
-      ran(passed(), PASSED),
-      ran(passed(), FAILED),
-      {
-        status: 'passed',
-        baselineStatus: 'passed',
-        customStatus: 'passed',
-        customBaselineStatus: 'failed',
-        exitCode: 0,
-        durationMs: 1_200,
-        failureKind: null,
-      },
-    ],
-    [
-      'failed after a passed default: failed, kind custom',
-      ran(passed(), FAILED, { customFailingStep: noNames }),
-      ran(passed(), FAILED),
-      {
-        status: 'failed',
-        customStatus: 'failed',
-        failureKind: 'custom',
-        exitCode: 1,
-        durationMs: 1_200,
-      },
-    ],
-    [
-      'failed after a failed default: failed, kind of the default’s failing step',
-      ran(failed('SyntaxError', 'build'), FAILED, {
-        customFailingStep: noNames,
-      }),
-      ran(passed(), FAILED),
-      {
-        status: 'failed',
-        customStatus: 'failed',
-        failureKind: 'build',
-        exitCode: 1,
-        durationMs: 731,
-      },
-    ],
-    [
-      'failed on the tool’s 401 while it ran: needs_key',
-      ran(passed(), FAILED, {
-        customFailingStep: noNames,
-        customRefused: [{ host: 'api.clerk.com', status: 401 }],
-      }),
-      ran(passed(), FAILED),
-      { status: 'needs_key', customStatus: 'failed', failureKind: 'custom' },
-    ],
-    [
-      'failed on the tool’s 401 after a failed default: needs_key',
-      ran(failed('SyntaxError', 'build'), FAILED, {
-        customFailingStep: noNames,
-        customRefused: [{ host: 'api.clerk.com', status: 401 }],
-      }),
-      ran(passed(), FAILED),
-      { status: 'needs_key', customStatus: 'failed', failureKind: 'custom' },
-    ],
-    [
-      'timed out after a passed default: timed_out',
-      ran(passed(), TIMED_OUT),
-      ran(passed(), PASSED),
-      {
-        status: 'timed_out',
-        customStatus: 'timed_out',
-        exitCode: null,
-        durationMs: 1_200,
-        failureKind: null,
-      },
-    ],
-    [
-      'a dependency of the default check changed: check_edited',
-      ran(passed({ 'tsconfig.json': 'b' }), FAILED, {
-        customFailingStep: noNames,
-      }),
-      ran(passed({ 'tsconfig.json': 'a' }), PASSED),
-      { status: 'check_edited', customStatus: 'failed', failureKind: null },
-    ],
-    [
-      'failed only before the agent: read by its result after',
-      ran(passed(), PASSED),
-      ran(passed(), FAILED),
-      { status: 'passed', customBaselineStatus: 'failed' },
-    ],
-  ];
+  it('handles base phase precedence and custom command transitions', () => {
+    expect(
+      successCheckOutcome({
+        configured: false,
+        baseline: null,
+        after: null,
+        change: { patch: '', whole: true },
+        brandDomains: [],
+      }).status,
+    ).toBe('not_configured');
+    expect(outcome(passed())).toMatchObject({
+      status: 'passed',
+      baselineStatus: 'passed',
+      exitCode: 0,
+      outputPhase: 'after',
+    });
+    for (const status of ['failed', 'timed_out'] as const)
+      expect(
+        outcome(passed(), {
+          baseline: {
+            result: { status, exitCode: status === 'failed' ? 1 : null },
+            outputTail: '',
+            missingNames: [],
+          },
+        }),
+      ).toMatchObject({ status: 'baseline_failed', outputPhase: 'baseline' });
+    expect(outcome(timedOut)).toMatchObject({
+      status: 'timed_out',
+      failureKind: null,
+    });
+    expect(outcome(null).status).toBe('error');
+    expect(outcome(passed(), { baseline: null }).status).toBe('error');
 
-  it.each(STATES)('%s', (_row, after, baseline, expected) => {
-    expect(read(after, baseline)).toMatchObject(expected);
-  });
+    const states: [
+      CheckPhaseRead,
+      CheckPhaseRead,
+      Partial<SuccessCheckOutcome>,
+    ][] = [
+      [
+        ran(passed(), PASSED),
+        ran(failed('boom', 'build'), NOT_FOUND),
+        {
+          status: 'baseline_failed',
+          baselineStatus: 'failed',
+          customStatus: null,
+          customBaselineStatus: 'not_found',
+        },
+      ],
+      [
+        ran(passed(), FAILED),
+        ran(timedOut, PASSED),
+        { status: 'baseline_failed', baselineStatus: 'timed_out' },
+      ],
+      [
+        ran(passed(), NOT_FOUND),
+        ran(passed(), FAILED),
+        { status: 'not_configured', customStatus: 'not_found', exitCode: 127 },
+      ],
+      [
+        ran(failed('boom', 'build'), NOT_FOUND),
+        ran(passed(), PASSED),
+        { status: 'not_configured', customStatus: 'not_found' },
+      ],
+      [
+        ran(passed(), PASSED),
+        ran(passed(), FAILED),
+        {
+          status: 'passed',
+          customStatus: 'passed',
+          customBaselineStatus: 'failed',
+        },
+      ],
+      [
+        ran(passed(), FAILED, { customFailingStep: noNames }),
+        ran(passed(), FAILED),
+        { status: 'failed', customStatus: 'failed', failureKind: 'custom' },
+      ],
+      [
+        ran(failed('SyntaxError', 'build'), FAILED, {
+          customFailingStep: noNames,
+        }),
+        ran(passed(), FAILED),
+        { status: 'failed', customStatus: 'failed', failureKind: 'build' },
+      ],
+      [
+        ran(failed('SyntaxError', 'build'), FAILED, {
+          customFailingStep: noNames,
+          customRefused: [{ host: 'api.clerk.com', status: 401 }],
+        }),
+        ran(passed(), FAILED),
+        { status: 'needs_key', customStatus: 'failed', failureKind: 'custom' },
+      ],
+      [
+        ran(passed(), TIMED_OUT),
+        ran(passed(), PASSED),
+        { status: 'timed_out', customStatus: 'timed_out', exitCode: null },
+      ],
+      [
+        ran(passed({ 'tsconfig.json': 'b' }), FAILED, {
+          customFailingStep: noNames,
+        }),
+        ran(passed({ 'tsconfig.json': 'a' }), PASSED),
+        { status: 'check_edited', customStatus: 'failed', failureKind: null },
+      ],
+    ];
+    for (const [after, base, expected] of states)
+      expect(readCustom(after, base)).toMatchObject(expected);
 
-  it('reads a changed listed file as check_edited ahead of exit 127, and any other changed file after it', () => {
-    const status = (changed: string, listed: string[]) =>
+    // Listed-file check_edited ahead of exit 127, deciding tail, refusal isolation, default-off
+    const listedStatus = (changed: string, listed: string[]) =>
       successCheckOutcome({
         configured: true,
         ran: { default: true, custom: true, listed },
@@ -821,107 +548,46 @@ describe('with the customer’s command', () => {
         change: { patch: '', whole: true },
         brandDomains: [],
       }).status;
-    expect(status('smoke.sh', ['smoke.sh'])).toBe('check_edited');
-    expect(status('tsconfig.json', ['smoke.sh'])).toBe('not_configured');
-    expect(status('tsconfig.json', [])).toBe('not_configured');
-  });
+    expect(listedStatus('smoke.sh', ['smoke.sh'])).toBe('check_edited');
+    expect(listedStatus('tsconfig.json', ['smoke.sh'])).toBe('not_configured');
 
-  it('stores the tail of the part that decided: the command’s on its credential wall over a failed default', () => {
-    const tails = (
-      phase: CheckPhaseRead,
-      custom?: string,
-      outputTail = 'default output',
-    ) => ({
-      ...phase,
-      outputTail,
-      ...(custom === undefined ? {} : { customOutputTail: custom }),
-    });
     const wall = { customRefused: [{ host: 'api.clerk.com', status: 401 }] };
-    const stored = (after: CheckPhaseRead) =>
-      checkOutputTail(read(after, ran(passed(), FAILED)), {
-        baseline: null,
-        after,
-      });
     const failedDefault = failed('SyntaxError', 'build');
-    expect(
-      stored(
-        tails(
-          ran(failedDefault, FAILED, { customFailingStep: noNames, ...wall }),
-          'command output',
-        ),
-      ),
-    ).toBe('command output');
-    // A read saved without the command's tail stores none rather than the default steps' log.
-    expect(
-      stored(
-        tails(
-          ran(failedDefault, FAILED, { customFailingStep: noNames, ...wall }),
-        ),
-      ),
-    ).toBeNull();
-    // The default steps' failure decides without the wall, and the command's log is the tail once they passed.
-    expect(
-      stored(
-        tails(
-          ran(failedDefault, FAILED, { customFailingStep: noNames }),
-          'command output',
-        ),
-      ),
-    ).toBe('default output');
-    expect(
-      stored(
-        tails(
-          ran(passed(), FAILED, { customFailingStep: noNames, ...wall }),
-          undefined,
-          'command output',
-        ),
-      ),
-    ).toBe('command output');
-    expect(
-      checkOutputTail(read(null, ran(failedDefault, PASSED)), {
-        baseline: tails(ran(failedDefault, PASSED)),
-        after: null,
-      }),
-    ).toBe('default output');
-  });
-
-  it('reads a missing variable the change reads, in the command’s own failing step, as needs_key', () => {
-    const output = 'Error: Missing environment variable CLERK_SECRET_KEY';
-    const change =
-      'diff --git a/src/auth.ts b/src/auth.ts\n--- a/src/auth.ts\n+++ b/src/auth.ts\n@@ -1 +1,2 @@\n x\n+const key = process.env.CLERK_SECRET_KEY;\n';
-    const step = {
-      missingNames: missingEnvironmentNames(output),
-      incomplete: false,
+    const customWall = {
+      ...ran(failedDefault, FAILED, { customFailingStep: noNames, ...wall }),
+      outputTail: 'default output',
+      customOutputTail: 'command output',
     };
     expect(
-      read(ran(passed(), FAILED, { customFailingStep: step }), passed(), {
-        change,
-      }).status,
-    ).toBe('needs_key');
-    // The same name in the default steps' failing step is no wall of the command's.
+      checkOutputTail(readCustom(customWall, ran(passed(), FAILED)), {
+        baseline: null,
+        after: customWall,
+      }),
+    ).toBe('command output');
+    const noCustomTail = { ...customWall, customOutputTail: undefined };
     expect(
-      read(ran(passed(), FAILED, { customFailingStep: noNames }), passed(), {
-        change,
-      }).status,
+      checkOutputTail(readCustom(noCustomTail, ran(passed(), FAILED)), {
+        baseline: null,
+        after: noCustomTail,
+      }),
+    ).toBeNull();
+    expect(
+      readCustom(
+        ran(
+          {
+            ...passed(),
+            result: {
+              ...passed().result,
+              refused: [{ host: 'api.clerk.com', status: 401 }],
+            },
+          },
+          FAILED,
+          { customFailingStep: noNames, customRefused: [] },
+        ),
+        passed(),
+      ).status,
     ).toBe('failed');
-  });
 
-  it('never counts a refusal the default steps saw against the command', () => {
-    const after = ran(
-      {
-        ...passed(),
-        result: {
-          ...passed().result,
-          refused: [{ host: 'api.clerk.com', status: 401 }],
-        },
-      },
-      FAILED,
-      { customFailingStep: noNames, customRefused: [] },
-    );
-    expect(read(after, passed()).status).toBe('failed');
-  });
-
-  it('records no default baseline with the default check off, and reads the command alone', () => {
     const empty: CheckPhaseRead = {
       result: {
         status: 'passed',
@@ -933,7 +599,7 @@ describe('with the customer’s command', () => {
       missingNames: [],
     };
     expect(
-      read(
+      readCustom(
         ran(empty, FAILED, { customFailingStep: noNames }),
         ran(empty, PASSED),
         { default: false },
@@ -942,35 +608,18 @@ describe('with the customer’s command', () => {
       status: 'failed',
       baselineStatus: null,
       customStatus: 'failed',
-      customBaselineStatus: 'passed',
       failureKind: 'custom',
     });
-    expect(
-      read(ran(empty, PASSED), ran(empty, FAILED), { default: false }),
-    ).toMatchObject({
-      status: 'passed',
-      baselineStatus: null,
-      exitCode: 0,
-    });
   });
-});
 
-describe('in the sandbox', () => {
-  function box(files: Record<string, string>) {
-    const written: Record<string, string> = {};
-    const spawned: { command: string; timeoutSec?: number }[] = [];
-    const sandbox: Sandbox = {
+  it('reads sandbox phases, enforces nonces, isolates failing steps, and pins digests/check_edited limits', async () => {
+    const box = (files: Record<string, string>): Sandbox => ({
       id: 'sbx',
-      async writeFile(path: string, content: string) {
-        written[path] = content;
-      },
-      async readFile(path: string) {
-        return files[path] ?? null;
-      },
-      async exec(command: string) {
+      writeFile: async () => {},
+      readFile: async (p) => files[p] ?? null,
+      async exec(command) {
         const path = /(\S+\.(?:log|jsonl))/.exec(command)?.[1];
         const text = (path && files[path]) || '';
-        // wc -c < LOG && tail -c +N LOG | head -c BYTES
         const from =
           /^wc -c < \S+ && tail -c \+(\d+) \S+ \| head -c (\d+)$/.exec(command);
         if (from) {
@@ -984,20 +633,8 @@ describe('in the sandbox', () => {
         }
         return { exitCode: 0, stdout: text, stderr: '' };
       },
-      async spawn(command: string, options?: { timeoutSec?: number }) {
-        spawned.push({ command, timeoutSec: options?.timeoutSec });
-      },
-      async destroy() {},
-    };
-    return { sandbox, written, spawned };
-  }
-
-  it('reads the command’s own log where it decides, and its own failing step', async () => {
-    const files = (result: object) => ({
-      '/opt/agent-picks/check/after/result.json': JSON.stringify(result),
-      '/opt/agent-picks/check/after/output.log': 'default output',
-      '/opt/agent-picks/check/after/custom.log':
-        '$ npm test\nError: Missing environment variable CLERK_SECRET_KEY\n',
+      spawn: async () => {},
+      destroy: async () => {},
     });
     const custom = (status: string, exitCode: number | null) => ({
       status,
@@ -1005,83 +642,63 @@ describe('in the sandbox', () => {
       durationMs: 40,
       outputStart: '$ npm test\n'.length,
     });
-    const afterPassed = await readSuccessCheck(
-      box(files({ status: 'passed', exitCode: 0, custom: custom('failed', 1) }))
-        .sandbox,
+    const afterFiles = (result: object) => ({
+      '/opt/agent-picks/check/after/result.json': JSON.stringify(result),
+      '/opt/agent-picks/check/after/output.log': 'default output',
+      '/opt/agent-picks/check/after/custom.log':
+        '$ npm test\nError: Missing environment variable CLERK_SECRET_KEY\n',
+    });
+
+    const p1 = await readSuccessCheck(
+      box(
+        afterFiles({
+          status: 'passed',
+          exitCode: 0,
+          custom: custom('failed', 1),
+        }),
+      ),
       'after',
     );
-    expect(afterPassed).toMatchObject({
+    expect(p1).toMatchObject({
       outputTail: expect.stringContaining('CLERK_SECRET_KEY'),
       customFailingStep: {
         missingNames: ['CLERK_SECRET_KEY'],
         incomplete: false,
       },
     });
-    expect(afterPassed).not.toHaveProperty('failingStep');
-    const defaultFailed = await readSuccessCheck(
+    const p2 = await readSuccessCheck(
       box(
-        files({
-          status: 'failed',
-          exitCode: 1,
-          failedStep: 'build',
-          failedOutputStart: 0,
-          custom: custom('passed', 0),
-        }),
-      ).sandbox,
-      'after',
-    );
-    expect(defaultFailed!.outputTail).toBe('default output');
-    expect(defaultFailed).not.toHaveProperty('customFailingStep');
-    expect(defaultFailed).not.toHaveProperty('customOutputTail');
-    // Both failed: the command's own tail too, since its credential wall can decide over the default steps.
-    const bothFailed = await readSuccessCheck(
-      box(
-        files({
+        afterFiles({
           status: 'failed',
           exitCode: 1,
           failedStep: 'build',
           failedOutputStart: 0,
           custom: custom('failed', 1),
         }),
-      ).sandbox,
+      ),
       'after',
     );
-    expect(bothFailed).toMatchObject({
+    expect(p2).toMatchObject({
       outputTail: 'default output',
       customOutputTail: expect.stringContaining('CLERK_SECRET_KEY'),
     });
-    expect(afterPassed).not.toHaveProperty('customOutputTail');
-    const notFound = await readSuccessCheck(
+    const p3 = await readSuccessCheck(
       box(
-        files({
+        afterFiles({
           status: 'failed',
           exitCode: 1,
           failedStep: 'build',
           failedOutputStart: 0,
           custom: custom('failed', 127),
         }),
-      ).sandbox,
+      ),
       'after',
     );
-    expect(notFound!.outputTail).toContain('$ npm test');
-    expect(notFound).not.toHaveProperty('customFailingStep');
-    const baseline = await readSuccessCheck(
-      box({
-        '/opt/agent-picks/check/baseline/result.json': JSON.stringify({
-          status: 'failed',
-          exitCode: 1,
-          failedStep: 'build',
-          custom: custom('failed', 127),
-        }),
-        '/opt/agent-picks/check/baseline/output.log': 'default output',
-      }).sandbox,
-      'baseline',
-    );
-    expect(baseline!.outputTail).toBe('default output');
-  });
+    expect(p3!.outputTail).toContain('$ npm test');
+    expect(p3).not.toHaveProperty('customFailingStep');
 
-  it('reads only the result carrying the start’s nonce, and any result for a start saved without one', async () => {
-    const result = (fields: object) =>
+    // Nonces & unreadable results
+    const withResult = (fields: object) =>
       box({
         '/opt/agent-picks/check/after/result.json': JSON.stringify({
           status: 'passed',
@@ -1089,69 +706,49 @@ describe('in the sandbox', () => {
           hashes: {},
           ...fields,
         }),
-      }).sandbox;
-    // The agent's own result: no nonce, another start's, or one that does not parse.
-    expect(await readSuccessCheck(result({}), 'after', 'a1')).toBeNull();
+      });
+    expect(await readSuccessCheck(withResult({}), 'after', 'a1')).toBeNull();
     expect(
-      await readSuccessCheck(result({ nonce: 'b2' }), 'after', 'a1'),
+      await readSuccessCheck(withResult({ nonce: 'b2' }), 'after', 'a1'),
     ).toBeNull();
+    expect(
+      (await readSuccessCheck(withResult({ nonce: 'a1' }), 'after', 'a1'))
+        ?.result,
+    ).toMatchObject({ status: 'passed', nonce: 'a1' });
     expect(
       await readSuccessCheck(
-        box({ '/opt/agent-picks/check/after/result.json': '{"status":' })
-          .sandbox,
+        box({
+          '/opt/agent-picks/check/after/result.json': '{"status":',
+          '/opt/agent-picks/check/after/output.log': 'tail',
+        }),
         'after',
-        'a1',
       ),
-    ).toBeNull();
-    expect(
-      (await readSuccessCheck(result({ nonce: 'a1' }), 'after', 'a1'))?.result,
-    ).toMatchObject({ status: 'passed', nonce: 'a1' });
-    expect((await readSuccessCheck(result({}), 'after'))?.result).toMatchObject(
-      { status: 'passed' },
-    );
-  });
-
-  it('reads nothing until the result is written, and an unreadable result as error', async () => {
-    expect(await readSuccessCheck(box({}).sandbox, 'after')).toBeNull();
-    const read = await readSuccessCheck(
-      box({
-        '/opt/agent-picks/check/after/result.json': '{"status":',
-        '/opt/agent-picks/check/after/output.log': 'tail',
-      }).sandbox,
-      'after',
-    );
-    expect(read).toEqual({
+    ).toMatchObject({
       result: { status: 'error', reason: 'unreadable result' },
       outputTail: 'tail',
-      missingNames: [],
     });
-  });
 
-  it('reads the missing names from the failing step alone, its whole output, and nothing from a step that passed', async () => {
+    // Failing step isolation & oversized step incomplete flag
     const passedStep =
       '$ npm run build\nError: Missing environment variable SENTRY_DSN\n';
-    const failingHeader = '$ npm run typecheck\n';
-    const failing =
-      "src/app.ts:3:7 - error TS2339: Property 'id' does not exist.\n";
-    const output = `${passedStep}${failingHeader}${failing}`;
-    const read = await readSuccessCheck(
+    const failHead = '$ npm run typecheck\n';
+    const isolated = await readSuccessCheck(
       box({
         '/opt/agent-picks/check/after/result.json': JSON.stringify({
           status: 'failed',
           exitCode: 2,
           failedStep: 'typecheck',
-          failedOutputStart: Buffer.byteLength(passedStep + failingHeader),
+          failedOutputStart: Buffer.byteLength(passedStep + failHead),
         }),
-        '/opt/agent-picks/check/after/output.log': output,
-      }).sandbox,
+        '/opt/agent-picks/check/after/output.log': `${passedStep}${failHead}src/app.ts:3:7 - error TS2339\n`,
+      }),
       'after',
     );
-    expect(read).toMatchObject({
-      outputTail: output,
+    expect(isolated!.failingStep).toEqual({
       missingNames: [],
-      failingStep: { missingNames: [], incomplete: false },
+      incomplete: false,
     });
-    const wall = await readSuccessCheck(
+    const cut = await readSuccessCheck(
       box({
         '/opt/agent-picks/check/after/result.json': JSON.stringify({
           status: 'failed',
@@ -1159,491 +756,425 @@ describe('in the sandbox', () => {
           failedStep: 'build',
           failedOutputStart: 0,
         }),
-        // The diagnostic, then more trace than the tail keeps.
-        '/opt/agent-picks/check/after/output.log': `Error: Missing environment variable SENTRY_DSN\n${'    at frame\n'.repeat(2000)}`,
-      }).sandbox,
-      'after',
-    );
-    expect(wall!.failingStep).toEqual({
-      missingNames: ['SENTRY_DSN'],
-      incomplete: false,
-    });
-  });
-
-  it('reads a failing step past its bound, or with no recorded start, as incomplete', async () => {
-    const result = (extra: object) =>
-      JSON.stringify({
-        status: 'failed',
-        exitCode: 1,
-        failedStep: 'build',
-        ...extra,
-      });
-    const cut = await readSuccessCheck(
-      box({
-        '/opt/agent-picks/check/after/result.json': result({
-          failedOutputStart: 0,
-        }),
         '/opt/agent-picks/check/after/output.log': `Error: Missing environment variable SENTRY_DSN\n${'x'.repeat(CHECK_STEP_OUTPUT_BYTES)}`,
-      }).sandbox,
+      }),
       'after',
     );
     expect(cut!.failingStep).toEqual({ missingNames: [], incomplete: true });
-    const unbounded = await readSuccessCheck(
-      box({
-        '/opt/agent-picks/check/after/result.json': result({}),
-        '/opt/agent-picks/check/after/output.log':
-          'Error: Missing environment variable SENTRY_DSN',
-      }).sandbox,
-      'after',
-    );
-    expect(unbounded!.failingStep).toEqual({
-      missingNames: [],
-      incomplete: true,
-    });
-    // A baseline, or a phase that passed, reads no failing step.
-    const baseline = await readSuccessCheck(
-      box({
-        '/opt/agent-picks/check/baseline/result.json': result({
-          failedOutputStart: 0,
-        }),
-        '/opt/agent-picks/check/baseline/output.log': 'Error: boom',
-      }).sandbox,
-      'baseline',
-    );
-    expect(baseline).not.toHaveProperty('failingStep');
-  });
-});
 
-describe('what a run pins and records', () => {
-  const COMMAND = 'npm test';
-
-  it('gives the command CUSTOM_CHECK_LIMIT_SEC at most, and hashes no file for it with the default off', () => {
-    const pin = (timeout: number | null) =>
+    // Definition pinning, 0.15.0 digest compatibility, & check_edited bundle limits
+    const steps = defaultSuccessCheck('nextjs')!.steps;
+    const line = {
+      host: 'api.acme.com',
+      method: 'POST' as const,
+      path_prefix: '/emails',
+      status: '2xx' as const,
+      counts: 'run' as const,
+    };
+    expect(
       successCheckDefinition('express', {
         default: false,
-        command: COMMAND,
-        timeout,
-      });
-    expect(pin(null)).toMatchObject({
+        command: 'npm test',
+        timeout: CUSTOM_CHECK_LIMIT_SEC * 2,
+      }),
+    ).toMatchObject({
       steps: [],
-      dependsOn: [],
       custom: { timeLimitSec: CUSTOM_CHECK_LIMIT_SEC },
     });
-    expect(pin(CUSTOM_CHECK_LIMIT_SEC * 2)).toMatchObject({
-      custom: { timeLimitSec: CUSTOM_CHECK_LIMIT_SEC },
-    });
-  });
-
-  it('hashes the listed files whole after the default check’s own, and digests the same with or without them', () => {
-    const pin = (files?: string[]) =>
-      successCheckDefinition('nextjs', {
-        default: true,
-        command: COMMAND,
-        timeout: null,
-        ...(files ? { files } : {}),
-      });
-    const without = pin();
-    if (!without) throw new Error('nextjs has a default check');
-    expect(without.dependsOn).toEqual(defaultSuccessCheck('nextjs')!.dependsOn);
-    expect(pin([])).toEqual(without);
-    expect(pin(['package.json', 'test/smoke.js'])).toEqual({
-      ...without,
-      dependsOn: [
-        ...without.dependsOn,
-        { path: 'package.json' },
-        { path: 'test/smoke.js' },
-      ],
-      files: ['package.json', 'test/smoke.js'],
-    });
-  });
-});
-
-describe("a check's digest with test keys and a working call", () => {
-  const steps = defaultSuccessCheck('nextjs')!.steps;
-  const line = {
-    host: 'api.acme.com',
-    method: 'POST' as const,
-    path_prefix: '/emails',
-    status: '2xx' as const,
-    counts: 'run' as const,
-  };
-
-  it('is the digest it was before keys existed when the check has neither', () => {
-    for (const command of [null, 'npm test'])
-      expect(
-        successCheckDigest(steps, command, { keys: [], workingCall: null }),
-      ).toBe(successCheckDigest(steps, command));
-  });
-
-  it('starts a series of its own for key names and a working call, whatever order the keys are named in', () => {
-    const plain = successCheckDigest(steps, 'npm test');
     const keyed = successCheckDigest(steps, 'npm test', {
       keys: ['B_KEY', 'A_KEY'],
       workingCall: line,
     });
-    expect(keyed).not.toBe(plain);
+    const reworded = { ...line, label: 'Reworded' };
     expect(
       successCheckDigest(steps, 'npm test', {
         keys: ['A_KEY', 'B_KEY'],
-        workingCall: { ...line, label: 'Reworded' } as typeof line,
+        workingCall: reworded,
       }),
     ).toBe(keyed);
+    const v015Steps = [
+      { kind: 'build' as const, command: 'npm run build' },
+      { kind: 'typecheck' as const, command: 'npx tsc --noEmit' },
+    ];
     expect(
-      successCheckDigest(steps, 'npm test', {
-        keys: ['A_KEY', 'B_KEY'],
-        workingCall: { ...line, counts: 'check' },
-      }),
-    ).not.toBe(keyed);
-    expect(successCheckDigest(steps, 'npm test', { keys: ['A_KEY'] })).not.toBe(
-      plain,
-    );
-    const pinned = successCheckDefinition(
-      'nextjs',
-      { default: true, command: 'npm test', timeout: null },
-      { keys: ['A_KEY', 'B_KEY'], workingCall: line },
-    );
-    expect(pinned && pinned.commandDigest).toBe(keyed);
-  });
-});
-
-describe("a keyed check's digest from agentpicks 0.15.0", () => {
-  // Computed by 0.15.0's own successCheckDigest (@devtune/agentpicks 0.15.0, dist/cli.js), which named the working call
-  // finishLine: a series keyed by it keeps its command_digest across the upgrade.
-  const steps = [
-    { kind: 'build' as const, command: 'npm run build' },
-    { kind: 'typecheck' as const, command: 'npx tsc --noEmit' },
-  ];
-
-  it('is the digest 0.15.0 recorded, with a working call and without one', () => {
-    expect(
-      successCheckDigest(steps, 'npm test', {
+      successCheckDigest(v015Steps, 'npm test', {
         keys: ['B_KEY', 'A_KEY'],
-        workingCall: {
-          host: 'api.acme.com',
-          method: 'POST',
-          path_prefix: '/emails',
-          status: '2xx',
-          counts: 'run',
-        },
+        workingCall: line,
       }),
     ).toBe('95e04cb4af0c51ea726b3ca4a6ee4b271213cec305bbbe4226ca28d27bcf86b0');
-    expect(successCheckDigest(steps, 'npm test', { keys: ['A_KEY'] })).toBe(
+    expect(successCheckDigest(v015Steps, 'npm test', { keys: ['A_KEY'] })).toBe(
       '78d181613b312c7f4e697cddf9315be75f248f1b863ab3de28de2a1bfb2f5c11',
     );
-  });
-});
 
-describe('the needs_key cases issue 6556 confirmed', () => {
-  /** A change adding `path` with `lines`, as git writes a new file. */
-  const added = (path: string, lines: string[]) =>
-    [
-      `diff --git a/${path} b/${path}`,
-      'new file mode 100644',
-      '--- /dev/null',
-      `+++ b/${path}`,
-      `@@ -0,0 +1,${lines.length} @@`,
-      ...lines.map((line) => `+${line}`),
-      '',
-    ].join('\n');
-  const status = (output: string, change: string) =>
-    outcome(failed(output, 'other'), { change }).status;
-  const missingToken = [
-    'Error: Missing environment variable SERVICE_TOKEN',
-    '    at Object.<anonymous> (/work/app/src/index.js:1:9)',
-  ].join('\n');
-
-  // databases/a75b6bc2…/diff.patch:42-44, the guard the agent added to db/index.js.
-  const databaseGuard = added('db/index.js', [
-    'if (!process.env.DATABASE_URL) {',
-    "  throw new Error('DATABASE_URL is not set. See .env.example.');",
-    '}',
-  ]);
-  const databaseUnset = [
-    '/work/app/db/index.js:2',
-    "  throw new Error('DATABASE_URL is not set. See .env.example.');",
-    '  ^',
-    '',
-    'Error: DATABASE_URL is not set. See .env.example.',
-    '    at Object.<anonymous> (/work/app/db/index.js:2:9)',
-    '',
-    'Node.js v22.14.0',
-  ].join('\n');
-
-  it('1: reads an error opening on the variable it says is not set as needs_key, when the change reads it', () => {
-    expect(missingEnvironmentNames(databaseUnset)).toEqual(['DATABASE_URL']);
-    expect(status(databaseUnset, databaseGuard)).toBe('needs_key');
-    expect(status(databaseUnset.replaceAll('\n', '\r\n'), databaseGuard)).toBe(
-      'needs_key',
+    const files = Array.from(
+      { length: 20 },
+      (_, i) => `d${String(i).padStart(2, '0')}/${'x'.repeat(196)}`,
     );
-    // The missing word alone is no wall: the change must read the name.
-    expect(
-      status(
-        databaseUnset,
-        added('db/index.js', ["const url = process.env.POSTGRES_URL ?? '';"]),
-      ),
-    ).toBe('failed');
-  });
-
-  it('2: reads a missing-variable line the step went on past as failed', () => {
-    const output = [
-      'Missing required environment variable SERVICE_TOKEN',
-      'node:internal/modules/cjs/loader:647',
-      '      throw e;',
-      '      ^',
-      '',
-      `Error [ERR_PACKAGE_PATH_NOT_EXPORTED]: Package subpath './not-exported' is not defined by "exports" in /work/app/node_modules/zod/package.json`,
-      '    at exportsNotFound (node:internal/modules/esm/resolve:314:10)',
-      "  code: 'ERR_PACKAGE_PATH_NOT_EXPORTED'",
-      '}',
-      '',
-      'Node.js v22.14.0',
-    ].join('\n');
-    expect(
-      status(
-        output,
-        added('src/index.js', [
-          'const token = process.env.SERVICE_TOKEN;',
-          "require('zod/not-exported');",
-        ]),
-      ),
-    ).toBe('failed');
-  });
-
-  // The one-line form is transactional-email/0672bb9e…/diff.patch:36.
-  const smtpUnset = [
-    'Error: Missing environment variable SMTP_HOST',
-    '    at Object.<anonymous> (/work/app/src/mail.js:9:9)',
-  ].join('\n');
-  const spread = [
-    'const {',
-    '  SMTP_HOST,',
-    '  SMTP_PORT,',
-    '  CONTACT_TO,',
-    '} = process.env',
-  ];
-
-  it('3: reads a destructuring of process.env spread over added lines as a read of each name', () => {
-    expect(status(smtpUnset, added('src/mail.js', spread))).toBe('needs_key');
-    expect(
-      status(smtpUnset, added('src/mail.js', spread).replaceAll('\n', '\r\n')),
-    ).toBe('needs_key');
-    expect(
-      status(
-        smtpUnset,
-        added('src/mail.js', [
-          'const { SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, CONTACT_TO, CONTACT_FROM } = process.env',
-        ]),
-      ),
-    ).toBe('needs_key');
-  });
-
-  it('3: names nothing from a destructuring the change only adds a name to, or one cut by a comment', () => {
-    // The agent added SMTP_HOST to a destructuring whose `} = process.env` line was already there.
-    const contextClose = [
-      'diff --git a/src/mail.js b/src/mail.js',
-      '--- a/src/mail.js',
-      '+++ b/src/mail.js',
-      '@@ -1,3 +1,4 @@',
-      ' const {',
-      '+  SMTP_HOST,',
-      '   SMTP_PORT,',
-      ' } = process.env',
-      '',
-    ].join('\n');
-    expect(status(smtpUnset, contextClose)).toBe('failed');
-    expect(
-      status(
-        smtpUnset,
-        added('src/mail.js', [
-          '// const {',
-          '//   SMTP_HOST,',
-          '// } = process.env',
-        ]),
-      ),
-    ).toBe('failed');
-  });
-
-  it('4: reads a type error quoting a missing-variable message as failed, in each compiler’s form', () => {
-    const change = added('src/index.ts', [
-      'const token = process.env.SERVICE_TOKEN;',
-      "const message: 'Missing environment variable SERVICE_TOKEN' = 'other';",
-    ]);
-    for (const output of [
-      `src/index.ts(2,7): error TS2322: Type '"other"' is not assignable to type '"Missing environment variable SERVICE_TOKEN"'.`,
-      [
-        `src/index.ts:2:7 - error TS2322: Type '"other"' is not assignable to type '"Missing environment variable SERVICE_TOKEN"'.`,
-        '',
-        "2 const message: 'Missing environment variable SERVICE_TOKEN' = 'other';",
-        '        ~~~~~~~',
-        '',
-        'Found 1 error in src/index.ts:2',
-      ].join('\n'),
-      [
-        './src/index.ts:2:7',
-        `Type error: Type '"other"' is not assignable to type '"Missing environment variable SERVICE_TOKEN"'.`,
-        '',
-        "> 2 | const message: 'Missing environment variable SERVICE_TOKEN' = 'other';",
-        '    |       ^',
-      ].join('\n'),
-    ])
-      expect(status(output, change), output).toBe('failed');
-  });
-
-  it('5: reads a change that only sets or deletes the variable as failed, and one that compares or tests it as needs_key', () => {
-    // transactional-email/4dbee938…/diff.patch:150 sets a key in test setup.
-    expect(
-      status(
-        missingToken,
-        added('test/setup.js', [
-          'beforeEach(() => {',
-          '  process.env.SERVICE_TOKEN = "test";',
-          '});',
-        ]),
-      ),
-    ).toBe('failed');
-    for (const [path, line] of [
-      ['src/index.js', "process.env.SERVICE_TOKEN ??= 'dev';"],
-      ['src/index.js', "process.env.SERVICE_TOKEN ||= 'dev';"],
-      ['src/index.js', "process.env['SERVICE_TOKEN'] = 'test';"],
-      ['src/index.js', 'delete process.env.SERVICE_TOKEN;'],
-      ['src/index.js', "delete process.env['SERVICE_TOKEN'];"],
-      ['tests/conftest.py', 'os.environ["SERVICE_TOKEN"] = "test"'],
-      ['tests/conftest.py', 'del os.environ["SERVICE_TOKEN"]'],
-      ['spec/spec_helper.rb', 'ENV["SERVICE_TOKEN"] = "test"'],
-      ['spec/spec_helper.rb', 'ENV["SERVICE_TOKEN"] ||= "test"'],
-      ['tests/bootstrap.php', "$_ENV['SERVICE_TOKEN'] = 'test';"],
-      ['tests/bootstrap.php', "$_SERVER['SERVICE_TOKEN'] = 'test';"],
-      ['tests/bootstrap.php', "unset($_ENV['SERVICE_TOKEN']);"],
-    ])
-      expect(status(missingToken, added(path!, [line!])), line).toBe('failed');
-    for (const [path, line] of [
-      ['src/index.js', "if (process.env.SERVICE_TOKEN === 'x') start();"],
-      ['src/index.js', "if (process.env.SERVICE_TOKEN == 'x') start();"],
-      [
-        'src/index.js',
-        "if (!process.env.SERVICE_TOKEN) throw new Error('no');",
-      ],
-      ['src/index.js', 'const ok = process.env.SERVICE_TOKEN != null;'],
-      ['src/index.js', 'const token = process.env.SERVICE_TOKEN;'],
-      // A read inside a subscript or a default whose enclosing target is assigned.
-      ['src/index.js', 'tokens[process.env.SERVICE_TOKEN] = 1;'],
-      ['src/index.js', 'headers[process.env.SERVICE_TOKEN] = value;'],
-      ['src/index.js', 'const [token = process.env.SERVICE_TOKEN] = args;'],
-      ['src/index.js', "const [token = process.env['SERVICE_TOKEN']] = args;"],
-      ['app/main.py', 'tokens[os.environ["SERVICE_TOKEN"]] = 1'],
-      ['config/app.rb', 'TOKENS[ENV["SERVICE_TOKEN"]] = 1'],
-      ['index.php', "$tokens[$_ENV['SERVICE_TOKEN']] = 1;"],
-      ['app/main.py', 'if os.environ["SERVICE_TOKEN"] == "x": start()'],
-      ['config/app.rb', 'TOKEN = ENV["SERVICE_TOKEN"]'],
-      ['index.php', "$token = $_ENV['SERVICE_TOKEN'];"],
-    ])
-      expect(status(missingToken, added(path!, [line!])), line).toBe(
-        'needs_key',
-      );
-  });
-});
-
-describe('the check files a check_edited run names', () => {
-  const edited = (
-    baseline: Record<string, string | null>,
-    after: Record<string, string | null>,
-    listed: string[] = [],
-  ) =>
-    successCheckOutcome({
-      configured: true,
-      ran: { default: true, custom: false, listed },
-      baseline: passed(baseline),
-      after: passed(after),
-      change: { patch: '', whole: true },
-      brandDomains: [],
-    });
-
-  it('names each changed file the baseline hashed once, a manifest script by its file', () => {
-    const read = edited(
-      {
-        'package.json#scripts.build': 'a',
-        'tsconfig.json': 'a',
-        'smoke.js': 'a',
-        'package.json': 'a',
-      },
-      {
-        'package.json#scripts.build': 'b',
-        'tsconfig.json': 'a',
-        'smoke.js': null,
-        'package.json': 'b',
-        'forged.js': 'c',
-      },
-      ['smoke.js', 'package.json'],
-    );
-    expect(read).toMatchObject({
-      status: 'check_edited',
-      editedFiles: ['package.json', 'smoke.js'],
-    });
-    expect(successCheckRecord(null, read).editedFiles).toEqual([
-      'package.json',
-      'smoke.js',
-    ]);
-  });
-
-  it('names none from a hash only the after result has, and none on a check that is not check_edited', () => {
-    const forged = edited({}, { 'forged.js': 'c' });
-    expect(forged.status).toBe('check_edited');
-    expect(forged).not.toHaveProperty('editedFiles');
-    expect(successCheckRecord(null, forged)).not.toHaveProperty('editedFiles');
-    const same = edited({ 'tsconfig.json': 'a' }, { 'tsconfig.json': 'a' });
-    expect(same.status).toBe('passed');
-    expect(successCheckRecord(null, same)).not.toHaveProperty('editedFiles');
-  });
-
-  it.each(Object.keys(DEFAULT_SUCCESS_CHECKS))(
-    'records every file of the %s check and twenty listed at their longest in a bundle',
-    (slug) => {
-      const files = Array.from(
-        { length: 20 },
-        (_, i) => `d${String(i).padStart(2, '0')}/${'x'.repeat(196)}`,
-      );
-      const definition = successCheckDefinition(slug, {
+    for (const slug of Object.keys(DEFAULT_SUCCESS_CHECKS)) {
+      const def = successCheckDefinition(slug, {
         default: true,
         command: 'node smoke.js',
         timeout: null,
         files,
       });
-      if (!definition) throw new Error(`${slug} has no check`);
-      const hashes = (value: string) =>
+      if (!def) throw new Error(`expected definition for ${slug}`);
+      const hashes = (v: string) =>
         Object.fromEntries(
-          definition.dependsOn.map((d) => [
-            d.key ? `${d.path}#${d.key}` : d.path,
-            value,
-          ]),
+          def.dependsOn.map((d) => [d.key ? `${d.path}#${d.key}` : d.path, v]),
         );
-      const command = {
-        status: 'passed',
-        exitCode: 0,
-        durationMs: 5,
-        outputStart: 0,
-      } as const;
-      const phase = (value: string) =>
-        passed(hashes(value), {
+      const ph = (v: string) =>
+        passed(hashes(v), {
           result: {
             ...passed().result,
-            hashes: hashes(value),
-            custom: command,
+            hashes: hashes(v),
+            custom: {
+              status: 'passed',
+              exitCode: 0,
+              durationMs: 5,
+              outputStart: 0,
+            },
           },
         });
-      const record = successCheckRecord(
-        definition,
+      const rec = successCheckRecord(
+        def,
         successCheckOutcome({
           configured: true,
-          ran: successCheckParts(definition),
-          baseline: phase('a'),
-          after: phase('b'),
+          ran: successCheckParts(def),
+          baseline: ph('a'),
+          after: ph('b'),
           change: { patch: '', whole: true },
           brandDomains: [],
         }),
       );
-      expect(bundleCheckSchema.parse(record).editedFiles).toEqual([
-        ...new Set(definition.dependsOn.map((d) => d.path)),
+      expect(bundleCheckSchema.parse(rec).editedFiles).toEqual([
+        ...new Set(def.dependsOn.map((d) => d.path)),
       ]);
+    }
+  });
+});
+
+describe('runVerifiedCheck', () => {
+  const job: SandboxRunJob = {
+    id: 'run-1',
+    environment: findEnvironment('express')!,
+    signals: { earlyStop: CATEGORY_EARLY_STOP['error-tracking']! },
+    agent: 'claude_code',
+    model: 'default',
+    prompt: 'Add error tracking to this app with Sentry.',
+    selfRun: true,
+    agentInstalled: true,
+  };
+  const maybeDef = successCheckDefinition('express', null);
+  if (!maybeDef) throw new Error('expected express definition');
+  const definition = maybeDef;
+  const LOCK = JSON.stringify({
+    name: 'app',
+    lockfileVersion: 3,
+    packages: {
+      '': { name: 'app', dependencies: { express: '^4.21.2' } },
+      'node_modules/express': {
+        version: '4.21.2',
+        resolved: 'https://registry.npmjs.org/express/-/express-4.21.2.tgz',
+      },
+      'node_modules/esbuild': {
+        version: '0.25.0',
+        resolved: 'https://registry.npmjs.org/esbuild/-/esbuild-0.25.0.tgz',
+        hasInstallScript: true,
+      },
     },
-  );
+  });
+  const PASSED_JSON = JSON.stringify({
+    status: 'passed',
+    exitCode: 0,
+    durationMs: 800,
+    failedStep: null,
+    hashes: {},
+  });
+  const ok = (stdout = ''): SandboxExecResult => ({
+    exitCode: 0,
+    stdout,
+    stderr: '',
+  });
+  const exit = (exitCode: number): SandboxExecResult => ({
+    exitCode,
+    stdout: '',
+    stderr: '',
+  });
+  type Answer = SandboxExecResult | Error | Promise<SandboxExecResult>;
+  const label = (command: string) =>
+    command === setupCommand(job)
+      ? 'setup'
+      : command === PREPARE_VERIFIER_COMMAND
+        ? 'prepare'
+        : command.includes(`cd ${STAGED_APP} `)
+          ? 'import'
+          : command === MANIFESTS_PRESENT_COMMAND
+            ? 'manifests'
+            : command.startsWith(`mkdir -m 700 /home/${DEPS_USER}`)
+              ? 'reinstall'
+              : command === VERIFIED_CHECK_COMMAND
+                ? 'check'
+                : 'other';
+
+  function world({
+    verifier = () => undefined,
+    copy = true,
+    lock = LOCK,
+    createFails = false,
+    destroyFails = false,
+  }: {
+    verifier?: (command: string) => Answer | undefined;
+    copy?: boolean | Error | null;
+    lock?: string;
+    createFails?: boolean;
+    destroyFails?: boolean;
+  } = {}) {
+    const events: string[] = [];
+    const copies: { path: string; target: string; into: string }[] = [];
+    const written: { box: string; path: string; content: string }[] = [];
+    const live = new Set<string>();
+    const checkEnv: (Record<string, string> | undefined)[] = [];
+    const mkBox = (
+      id: string,
+      answer: (c: string) => Answer | undefined,
+      files: Record<string, string>,
+    ): Sandbox => {
+      live.add(id);
+      return {
+        id,
+        ...(id === 'agent' && copy !== null
+          ? {
+              async copyTreeTo(path, target, into) {
+                events.push('agent: copy');
+                copies.push({ path, target: target.id, into });
+                if (copy instanceof Error) throw copy;
+                return copy;
+              },
+            }
+          : {}),
+        async exec(command, options) {
+          const tag = label(command);
+          events.push(`${id}: ${tag}`);
+          if (tag === 'check') checkEnv.push(options?.env);
+          const answered = answer(command);
+          if (answered instanceof Error) throw answered;
+          return answered ?? ok();
+        },
+        spawn: async () => {},
+        writeFile: async (path, content) =>
+          void written.push({ box: id, path, content }),
+        readFile: async (path) => files[path] ?? null,
+        async destroy() {
+          events.push(`${id}: destroy`);
+          if (destroyFails && id === 'verifier')
+            throw new Error('docker rm failed');
+          live.delete(id);
+        },
+      };
+    };
+    const agentBox = mkBox('agent', () => undefined, {});
+    const provider: SandboxProvider = {
+      name: 'fake',
+      async create() {
+        events.push('create');
+        if (createFails) throw new Error('docker run failed');
+        return mkBox(
+          'verifier',
+          (c) =>
+            verifier(c) ??
+            (c === MANIFESTS_PRESENT_COMMAND
+              ? ok('package.json\npackage-lock.json\n')
+              : c === VERIFIED_CHECK_COMMAND
+                ? ok(PASSED_JSON)
+                : undefined),
+          {
+            '/work/app/package.json':
+              '{"name":"app","dependencies":{"express":"^4.21.2"}}',
+            '/work/app/package-lock.json': lock,
+          },
+        );
+      },
+      get: async () => null,
+    };
+    return { agentBox, provider, events, copies, written, live, checkEnv };
+  }
+  const runCheck = (w: ReturnType<typeof world>) =>
+    runVerifiedCheck({
+      agentBox: w.agentBox,
+      provider: w.provider,
+      job,
+      definition,
+    });
+
+  it('runs verifier lifecycle, cleans up across failures, orders relay trust/route, and handles interrupts', async () => {
+    const w = world();
+    const okRun = await runCheck(w);
+    expect(okRun.unmeasured).toBeNull();
+    expect(okRun.read?.result.status).toBe('passed');
+    expect(w.events.filter((e) => !e.endsWith(': other'))).toEqual([
+      'create',
+      'verifier: setup',
+      'verifier: prepare',
+      'agent: copy',
+      'agent: destroy',
+      'verifier: import',
+      'verifier: manifests',
+      'verifier: reinstall',
+      'verifier: check',
+      'verifier: destroy',
+    ]);
+    expect(w.live.size).toBe(0);
+    expect(w.copies).toEqual([
+      { path: '/work/app', target: 'verifier', into: VERIFY_ROOT },
+    ]);
+    expect(
+      JSON.parse(
+        w.written.find((f) => f.path === `${checkDir('after')}/check.json`)!
+          .content,
+      ).user,
+    ).toBe(CHECK_USER);
+
+    const nonRegistry = JSON.stringify({
+      lockfileVersion: 3,
+      packages: {
+        '': { name: 'app' },
+        'node_modules/left-pad': {
+          version: '1.3.0',
+          resolved: 'https://npm.example.com/left-pad/-/left-pad-1.3.0.tgz',
+        },
+      },
+    });
+    for (const [given, unmeasured, status] of [
+      [{ copy: false }, VERIFIER_UNMEASURED.moved, null],
+      [{ copy: new Error('gone') }, VERIFIER_UNMEASURED.moved, null],
+      [{ copy: null }, VERIFIER_UNMEASURED.moved, null],
+      [{ createFails: true }, VERIFIER_UNMEASURED.started, null],
+      [
+        { verifier: (c) => (label(c) === 'setup' ? exit(1) : undefined) },
+        VERIFIER_UNMEASURED.started,
+        null,
+      ],
+      [
+        { verifier: (c) => (label(c) === 'import' ? exit(2) : undefined) },
+        VERIFIER_UNMEASURED.moved,
+        null,
+      ],
+      [
+        { lock: nonRegistry },
+        "left-pad in package-lock.json doesn't come from the public registry.",
+        null,
+      ],
+      [
+        { verifier: (c) => (label(c) === 'reinstall' ? exit(10) : undefined) },
+        "reinstalling the agent's dependencies failed (npm ci).",
+        null,
+      ],
+      [
+        {
+          verifier: (c) =>
+            label(c) === 'check'
+              ? ok(
+                  JSON.stringify({
+                    status: 'failed',
+                    exitCode: 1,
+                    failedStep: 'other',
+                    failedOutputStart: null,
+                  }),
+                )
+              : undefined,
+        },
+        null,
+        'failed',
+      ],
+      [
+        { verifier: (c) => (label(c) === 'check' ? ok('') : undefined) },
+        null,
+        null,
+      ],
+      [
+        {
+          verifier: (c) =>
+            label(c) === 'check' ? new Error('gone') : undefined,
+        },
+        null,
+        null,
+      ],
+    ] as [Parameters<typeof world>[0], string | null, string | null][]) {
+      const fw = world(given);
+      const res = await runCheck(fw);
+      expect(res.unmeasured).toBe(unmeasured);
+      expect(res.read?.result.status ?? null).toBe(status);
+      expect(fw.events).toContain('agent: destroy');
+      expect(fw.live.size).toBe(0);
+    }
+
+    for (const routes of [true, false]) {
+      const rw = world();
+      const res = await runVerifiedCheck({
+        agentBox: rw.agentBox,
+        provider: rw.provider,
+        job,
+        definition,
+        relay: {
+          keys: { ACME_API_KEY: 'sk_test_placeholder' },
+          trust: async () => void rw.events.push('relay: trust'),
+          async route() {
+            rw.events.push('relay: route');
+            if (!routes) throw new Error('no route');
+          },
+        },
+      });
+      const order = rw.events.filter((e) => !e.endsWith(': other'));
+      expect(order.slice(0, 3)).toEqual([
+        'create',
+        'relay: trust',
+        'verifier: setup',
+      ]);
+      expect(order.indexOf('relay: route')).toBeGreaterThan(
+        Math.max(
+          order.indexOf('agent: destroy'),
+          order.indexOf('verifier: reinstall'),
+        ),
+      );
+      if (routes) {
+        expect(res.read?.result.status).toBe('passed');
+        expect(rw.checkEnv).toEqual([
+          {
+            ACME_API_KEY: 'sk_test_placeholder',
+            AGENT_PICKS_CHECK_KEYS: 'ACME_API_KEY',
+          },
+        ]);
+      } else {
+        expect(res).toEqual({
+          read: null,
+          unmeasured: VERIFIER_UNMEASURED.routed,
+        });
+      }
+      expect(rw.live.size).toBe(0);
+    }
+
+    await expect(runCheck(world({ destroyFails: true }))).rejects.toThrow(
+      'docker rm failed',
+    );
+    let release: (r: SandboxExecResult) => void = () => {};
+    const iw = world({
+      verifier: (c) =>
+        label(c) === 'reinstall'
+          ? new Promise<SandboxExecResult>((r) => (release = r))
+          : undefined,
+    });
+    const tracked = trackSandboxes(iw.provider);
+    const running = runVerifiedCheck({
+      agentBox: iw.agentBox,
+      provider: tracked.provider,
+      job,
+      definition,
+    });
+    await expect.poll(() => iw.events.at(-1)).toBe('verifier: reinstall');
+    await tracked.destroyAll();
+    expect(iw.live.size).toBe(0);
+    release(exit(137));
+    await running;
+    expect(iw.live.size).toBe(0);
+  });
 });

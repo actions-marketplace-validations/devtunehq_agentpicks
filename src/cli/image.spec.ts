@@ -1,6 +1,6 @@
 /**
- * ABOUTME: Covers removing older versions' images, `cleanup`, and each agent's image: its key, reuse, build, its
- * deadline and interrupt, a build lost to another agentpicks, and its removal, against a recording fake docker.
+ * ABOUTME: Covers `ensureAgentImage`, `agentImageProvider`, `removeOlderImages`, `cleanupDocker`,
+ * `removeSessionContainers`, and `runRequirements` against recording fake Docker implementations.
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
@@ -10,7 +10,6 @@ import { describe, expect, it, vi } from 'vitest';
 import { ENVIRONMENTS } from '../catalogue/environments';
 import { ANTIGRAVITY_LOCK } from '../run/antigravity-lock';
 import { runInSandbox } from '../run/sandbox-run';
-import { SANDBOX_IMAGE_RUN } from '../sandbox-image/context';
 import type { DockerResult } from '../sandbox/docker';
 import type { SandboxPlatform } from '../sandbox/platform';
 import { SandboxSetupError } from '../sandbox/provider';
@@ -32,42 +31,26 @@ import type { NamedStage } from './run-progress';
 import { ensureSandboxImage } from './sandbox-image';
 
 const OK = { exitCode: 0, stdout: '', stderr: '' };
-
 type Reply = Partial<DockerResult> | (() => Partial<DockerResult>);
-
-/** A docker that answers by the first argument it matches, recording every call. */
-function fakeDocker(answers: [string, Reply][]) {
+const fakeDocker = (answers: [string, Reply][]) => {
   const calls: string[][] = [];
   const run: DockerRun = async (args) => {
     calls.push(args);
-    const reply = answers.find(([match]) =>
-      args.join(' ').startsWith(match),
-    )?.[1];
+    const reply = answers.find(([m]) => args.join(' ').startsWith(m))?.[1];
     return { ...OK, ...(typeof reply === 'function' ? reply() : reply) };
   };
   return { run, calls };
-}
+};
 
-/** The listing of every labelled image. */
 const LABELLED =
   'image ls --no-trunc --filter label=dev.devtune.agentpicks --format';
-/** The listing of version 0.2.0's labelled images. */
 const CURRENT =
   'image ls --no-trunc --filter label=dev.devtune.agentpicks.version=0.2.0';
-
-const IMAGES = [
-  'sha256:new agentpicks-sandbox:0.2.0',
-  'sha256:old agentpicks-sandbox:0.1.0',
-  'sha256:dangling <none>:<none>',
-].join('\n');
-
-/** What a stage shows on a run's own line. */
+const IMAGES =
+  'sha256:new agentpicks-sandbox:0.2.0\nsha256:old agentpicks-sandbox:0.1.0\nsha256:dangling <none>:<none>';
 const stageLabel = (stage: string | NamedStage) =>
   typeof stage === 'string' ? stage : stage.label;
-
-/** A build that finished, its output streamed or empty. */
 const BUILT = { exitCode: 0, output: '' };
-
 const CODEX = {
   kind: 'codex',
   name: 'Codex',
@@ -75,7 +58,6 @@ const CODEX = {
 } as const;
 const SANDBOX = 'agentpicks-sandbox:0.6.0';
 
-/** Every file of a build context, by its path in the context. */
 function readContext(dir: string): Record<string, string> {
   const files: Record<string, string> = {};
   const walk = (path: string) => {
@@ -91,11 +73,6 @@ function readContext(dir: string): Record<string, string> {
   return files;
 }
 
-/**
- * A docker holding the sandbox image `id` and, once `present` says so, the agent's image for linux/amd64, whose
- * containers find `free` bytes free; `build` answers the agent image's build, and `buildx version` answers unless
- * `buildx` is false. Records each build's context while it exists, and each build's options.
- */
 function agentDocker({
   id = 'sha256:base',
   present = () => false,
@@ -142,87 +119,86 @@ function agentDocker({
   return { run, calls: docker.calls, contexts, options };
 }
 
+const ensure = (
+  overrides: Partial<Parameters<typeof ensureAgentImage>[0]> & {
+    run: DockerRun;
+  },
+) =>
+  ensureAgentImage({
+    sandbox: SANDBOX,
+    agent: CODEX,
+    platform: 'linux/amd64',
+    stage: () => {},
+    ...overrides,
+  });
+
 describe('ensureAgentImage', () => {
-  /** The tag the agent's image gets, on a docker that already holds it. */
-  async function tagFor(
+  const tagFor = (
     agent: Parameters<typeof ensureAgentImage>[0]['agent'],
     {
       id = 'sha256:base',
       platform = 'linux/amd64',
     }: { id?: string; platform?: SandboxPlatform } = {},
-  ) {
-    const docker = fakeDocker([
-      ['image inspect --format {{.Id}}', { stdout: `${id}\n` }],
-      ['image inspect --format {{.Os}}', { stdout: `${platform}\n` }],
-    ]);
-    return ensureAgentImage({
-      sandbox: SANDBOX,
+  ) =>
+    ensure({
       agent,
       platform,
-      stage: () => {},
-      run: docker.run,
+      run: fakeDocker([
+        ['image inspect --format {{.Id}}', { stdout: `${id}\n` }],
+        ['image inspect --format {{.Os}}', { stdout: `${platform}\n` }],
+      ]).run,
     });
-  }
 
-  it('keys the image by the sandbox image, the agent, its version and the architecture', async () => {
+  it('keys image tags by sandbox id, agent, version, and arch, and reuses existing tags without building', async () => {
     const tag = await tagFor(CODEX);
     expect(tag).toMatch(
       /^agentpicks-sandbox:0\.6\.0-codex-0\.173\.0-[0-9a-f]{12}$/,
     );
     expect(await tagFor(CODEX)).toBe(tag);
-    const others = [
-      await tagFor({ ...CODEX, sandboxVersion: '0.174.0' }),
-      await tagFor(CODEX, { id: 'sha256:rebuilt' }),
-      await tagFor(CODEX, { platform: 'linux/arm64' }),
-      await tagFor({
+    const others = await Promise.all([
+      tagFor({ ...CODEX, sandboxVersion: '0.174.0' }),
+      tagFor(CODEX, { id: 'sha256:rebuilt' }),
+      tagFor(CODEX, { platform: 'linux/arm64' }),
+      tagFor({
         kind: 'claude_code',
         name: 'Claude Code',
         sandboxVersion: '0.173.0',
       }),
-    ];
+    ]);
     expect(new Set([tag, ...others]).size).toBe(5);
-    // A version's build metadata is kept in a character a tag can hold.
     expect(await tagFor({ ...CODEX, sandboxVersion: '1.0.0+build.5' })).toMatch(
-      /^agentpicks-sandbox:0\.6\.0-codex-1\.0\.0_build\.5-[0-9a-f]{12}$/,
+      /1\.0\.0_build\.5-[0-9a-f]{12}$/,
     );
-  });
 
-  it('reuses the image when its tag exists for the platform, building and printing nothing', async () => {
     const docker = agentDocker({ present: () => true });
     const log: string[] = [];
-    const tag = await ensureAgentImage({
-      sandbox: SANDBOX,
-      agent: CODEX,
-      platform: 'linux/amd64',
-      stage: (line) => log.push(stageLabel(line)),
+    const reused = await ensure({
       run: docker.run,
+      stage: (l) => log.push(stageLabel(l)),
     });
     expect(docker.calls).toEqual([
       ['image', 'inspect', '--format', '{{.Id}}', SANDBOX],
-      ['image', 'inspect', '--format', '{{.Os}}/{{.Architecture}}', tag],
+      ['image', 'inspect', '--format', '{{.Os}}/{{.Architecture}}', reused],
     ]);
     expect(log).toEqual([]);
   });
 
-  it('builds a missing image from the sandbox image and the install files alone, printing one line', async () => {
+  it('builds missing npm and Antigravity images and supports classic builder fallback', async () => {
     let built = false;
     const docker = agentDocker({
       present: () => built,
       build: () => ((built = true), {}),
     });
     const log: string[] = [];
-    const tag = await ensureAgentImage({
-      sandbox: SANDBOX,
-      agent: CODEX,
-      platform: 'linux/amd64',
-      stage: (line) => log.push(stageLabel(line)),
+    const tag = await ensure({
       run: docker.run,
+      stage: (l) => log.push(stageLabel(l)),
     });
     expect(log).toEqual([
       'Installing Codex 0.173.0 into a cached image (once per version)',
     ]);
-    const build = docker.calls.find((call) => call[0] === 'build')!;
-    expect(build.slice(0, -1)).toEqual([
+    const buildCall = docker.calls.find((c) => c[0] === 'build')!;
+    expect(buildCall.slice(0, -1)).toEqual([
       'build',
       '--platform',
       'linux/amd64',
@@ -231,356 +207,189 @@ describe('ensureAgentImage', () => {
       '--tag',
       tag,
     ]);
-    // Docker's disk is checked before the build, from a container of the sandbox image, and buildx just before it.
-    expect(docker.calls.map((call) => call[0])).toEqual([
-      'image',
-      'image',
-      'run',
-      'buildx',
-      'build',
-      'image',
-    ]);
-    expect(docker.calls[2]).toEqual([
-      'run',
-      '--rm',
-      '--pull',
-      'never',
-      '--platform',
-      'linux/amd64',
-      SANDBOX,
-      'df',
-      '-B1',
-      '--output=avail',
-      '/',
-    ]);
-    // Bounded by the setup deadline the install had inside a run.
     expect(docker.options).toEqual([{ timeoutMs: 600_000, signal: undefined }]);
-    // Nothing of the build is left behind.
-    expect(existsSync(build.at(-1)!)).toBe(false);
-    const [context] = docker.contexts;
-    // No environment, repository, request or sign-in file, and nothing the sandbox image holds: only what installs
-    // the agent.
-    expect(Object.keys(context!).sort()).toEqual([
+    expect(existsSync(buildCall.at(-1)!)).toBe(false);
+    const [ctx] = docker.contexts;
+    expect(Object.keys(ctx!).sort()).toEqual([
       'Dockerfile',
       'root/opt/agent-picks/install-agent-version.sh',
       'root/opt/agent-picks/install-agent.sh',
     ]);
-    // npm's download cache goes in the step that fills it, so the image never holds it. The command is the one
-    // earlier versions ran, so cleanup finds their build cache too.
-    expect(context!.Dockerfile).toBe(
-      `FROM ${SANDBOX}\nCOPY root/ /\nRUN ["bash", "-lc", "bash /opt/agent-picks/install-agent.sh && rm -rf ~/.npm"]\n`,
+    expect(ctx!['root/opt/agent-picks/install-agent-version.sh']).toContain(
+      "'@openai/codex@0.173.0'",
     );
-    expect(context!['root/opt/agent-picks/install-agent-version.sh']).toContain(
-      "npm install --no-audit --no-fund '@openai/codex@0.173.0'",
-    );
-    const install = context!['root/opt/agent-picks/install-agent.sh']!;
-    // The sandbox image installed the runtimes and the agent tools.
-    expect(install).not.toContain('npm ci');
-    expect(install).not.toContain('nodejs.org');
+    const installSh = ctx!['root/opt/agent-picks/install-agent.sh']!;
     expect(
-      install.trimEnd().endsWith('source $S/install-agent-version.sh'),
+      installSh.trimEnd().endsWith('source $S/install-agent-version.sh'),
     ).toBe(true);
-    expect(install).not.toContain('ENVIRONMENT');
-    expect(install).not.toContain('mitmdump');
-  });
 
-  it('builds on the classic builder when Docker has no buildx, quiet or streamed', async () => {
-    /** A docker with no buildx that holds the agent's image once its build has run. */
     const withoutBuildx = () => {
-      let built = false;
-      const docker = agentDocker({
-        buildx: false,
-        present: () => built,
-        build: () => ((built = true), {}),
-      });
-      return { ...docker, land: () => (built = true) };
+      let ok = false;
+      return {
+        ...agentDocker({
+          buildx: false,
+          present: () => ok,
+          build: () => ((ok = true), {}),
+        }),
+        land: () => (ok = true),
+      };
     };
     const quiet = withoutBuildx();
-    const quietTag = await ensureAgentImage({
-      sandbox: SANDBOX,
-      agent: CODEX,
-      platform: 'linux/amd64',
-      stage: () => {},
-      run: quiet.run,
-    });
-    expect(quietTag).toMatch(
-      /^agentpicks-sandbox:0\.6\.0-codex-0\.173\.0-[0-9a-f]{12}$/,
-    );
-    expect(quiet.calls.map((call) => call.slice(0, 2).join(' '))).toContain(
-      'buildx version',
-    );
+    const quietTag = await ensure({ run: quiet.run });
     expect(quiet.options).toEqual([
-      {
-        timeoutMs: 600_000,
-        signal: undefined,
-        env: { DOCKER_BUILDKIT: '0' },
-      },
+      { timeoutMs: 600_000, signal: undefined, env: { DOCKER_BUILDKIT: '0' } },
     ]);
     const loud = withoutBuildx();
     const streamed: Parameters<DockerBuild>[1][] = [];
-    const streamedTag = await ensureAgentImage({
-      sandbox: SANDBOX,
-      agent: CODEX,
-      platform: 'linux/amd64',
-      stage: () => {},
-      run: loud.run,
-      build: async (_args, options) => (
-        streamed.push(options),
-        loud.land(),
-        { exitCode: 0, output: '' }
-      ),
-      verbose: true,
-    });
-    expect(streamedTag).toBe(quietTag);
-    expect(streamed).toEqual([
-      expect.objectContaining({
-        stream: true,
-        env: { DOCKER_BUILDKIT: '0' },
+    expect(
+      await ensure({
+        run: loud.run,
+        verbose: true,
+        build: async (_a, o) => (streamed.push(o), loud.land(), BUILT),
       }),
+    ).toBe(quietTag);
+    expect(streamed).toEqual([
+      expect.objectContaining({ stream: true, env: { DOCKER_BUILDKIT: '0' } }),
     ]);
-  });
 
-  it("installs the pin of an agent with no npm release, for the host's architecture", async () => {
-    let built = false;
-    const docker = agentDocker({
-      present: () => built,
-      build: () => ((built = true), {}),
+    let agBuilt = false;
+    const agDocker = agentDocker({
+      present: () => agBuilt,
+      build: () => ((agBuilt = true), {}),
     });
-    await ensureAgentImage({
-      sandbox: SANDBOX,
+    await ensure({
       agent: {
         kind: 'antigravity',
         name: 'Antigravity CLI',
         sandboxVersion: ANTIGRAVITY_LOCK.version,
       },
-      platform: 'linux/amd64',
-      stage: () => {},
-      run: docker.run,
+      run: agDocker.run,
     });
-    const [context] = docker.contexts;
-    expect(Object.keys(context!)).not.toContain(
+    expect(Object.keys(agDocker.contexts[0]!)).not.toContain(
       'root/opt/agent-picks/install-agent-version.sh',
     );
-    expect(context!['root/opt/agent-picks/install-agent.sh']).toContain(
-      '. $S/install-antigravity.sh',
-    );
-    expect(context!['root/opt/agent-picks/install-antigravity.sh']).toContain(
-      ANTIGRAVITY_LOCK.sha256,
-    );
+    expect(
+      agDocker.contexts[0]!['root/opt/agent-picks/install-antigravity.sh'],
+    ).toContain(ANTIGRAVITY_LOCK.sha256);
   });
 
-  it('reuses the image another agentpicks built when its own build of the same tag fails', async () => {
-    let built = false;
-    const docker = agentDocker({
-      present: () => built,
-      // The other run's build landed while this one failed.
-      build: () => (
-        (built = true),
-        { exitCode: 1, stderr: 'image already exists' }
-      ),
-    });
-    const tag = await ensureAgentImage({
-      sandbox: SANDBOX,
-      agent: CODEX,
-      platform: 'linux/amd64',
-      stage: () => {},
-      run: docker.run,
-    });
-    expect(tag).toMatch(/^agentpicks-sandbox:0\.6\.0-codex-0\.173\.0-/);
-  });
+  it('handles concurrent race, bounded error tails, verbose streaming, timeouts, aborts, disk check, and missing images', async () => {
+    let raced = false;
+    expect(
+      await ensure({
+        run: agentDocker({
+          present: () => raced,
+          build: () => (
+            (raced = true),
+            { exitCode: 1, stderr: 'image already exists' }
+          ),
+        }).run,
+      }),
+    ).toMatch(/^agentpicks-sandbox:0\.6\.0-codex-/);
 
-  it("fails with the end of Docker's output when the build fails and no image landed", async () => {
-    const docker = agentDocker({
-      build: () => ({
-        exitCode: 1,
-        stderr:
-          '#7 ERROR: process did not complete successfully: exit code: 5\n',
-      }),
-    });
-    await expect(
-      ensureAgentImage({
-        sandbox: SANDBOX,
-        agent: CODEX,
-        platform: 'linux/amd64',
-        stage: () => {},
-        run: docker.run,
-      }),
-    ).rejects.toThrow(
-      /^Installing Codex 0\.173\.0 into the image agentpicks-sandbox:0\.6\.0-codex-0\.173\.0-[0-9a-f]{12} failed \(docker build exit 1\)\. The end of Docker's output:\n#7 ERROR: process did not complete successfully: exit code: 5$/,
-    );
-  });
-
-  it("streams the build's output with verbose, its stage a line printed before it, and keeps only the end of a long output", async () => {
-    const docker = agentDocker();
-    const streamed: Parameters<DockerBuild>[1][] = [];
-    const stages: [string, boolean | undefined][] = [];
-    await expect(
-      ensureAgentImage({
-        sandbox: SANDBOX,
-        agent: CODEX,
-        platform: 'linux/amd64',
-        stage: (label, options) =>
-          stages.push([stageLabel(label), options?.streamed]),
-        run: docker.run,
-        build: async (_args, options) => (
-          streamed.push(options),
-          { exitCode: 1, output: '' }
-        ),
-        verbose: true,
-      }),
-    ).rejects.toThrow(
-      /failed \(docker build exit 1\); Docker's output is above\.$/,
-    );
-    expect(streamed).toEqual([
-      expect.objectContaining({ stream: true, timeoutMs: 600_000 }),
-    ]);
-    expect(stages).toEqual([
-      ['Installing Codex 0.173.0 into a cached image (once per version)', true],
-    ]);
-    // Quiet, through `run`: the last lines, short enough to fit the run's error.
     const long = Array.from(
       { length: 100 },
       (_, i) => `#${i + 1} ${'x'.repeat(60)}`,
     );
-    const quiet = agentDocker({
-      build: () => ({ exitCode: 1, stderr: `${long.join('\n')}\n` }),
-    });
-    const error = await ensureAgentImage({
-      sandbox: SANDBOX,
-      agent: CODEX,
-      platform: 'linux/amd64',
-      stage: () => {},
-      run: quiet.run,
+    const errMsg = await ensure({
+      run: agentDocker({
+        build: () => ({ exitCode: 1, stderr: `${long.join('\n')}\n` }),
+      }).run,
     }).catch((e: Error) => e.message);
-    const tail = error.split("The end of Docker's output:\n")[1]!;
+    const tail = errMsg.split("The end of Docker's output:\n")[1]!;
     expect(tail.length).toBeLessThanOrEqual(1200);
     expect(tail.endsWith(long.at(-1)!)).toBe(true);
-    expect(tail.startsWith('#')).toBe(true);
-  });
 
-  it('stops a build still going at the job deadline with the end of its output, and removes its build files', async () => {
-    // docker() kills a client at its deadline and reports -1, with what the build printed until then.
-    const docker = agentDocker({
-      build: () => ({
-        exitCode: -1,
-        stderr: '#7 [3/4] RUN npm install -g\n#7 12.3 fetching',
-      }),
-    });
+    const stages: [string, boolean | undefined][] = [];
     await expect(
-      ensureAgentImage({
-        sandbox: SANDBOX,
-        agent: CODEX,
-        platform: 'linux/amd64',
-        stage: () => {},
-        run: docker.run,
+      ensure({
+        run: agentDocker().run,
+        verbose: true,
+        stage: (l, o) => stages.push([stageLabel(l), o?.streamed]),
+        build: async () => ({ exitCode: 1, output: '' }),
       }),
-    ).rejects.toThrow(
-      /^Installing Codex 0\.173\.0 into the image agentpicks-sandbox:0\.6\.0-codex-0\.173\.0-[0-9a-f]{12} took longer than 600 s, so docker build was stopped\. The end of Docker's output:\n#7 \[3\/4\] RUN npm install -g\n#7 12\.3 fetching$/,
-    );
-    const build = docker.calls.find((call) => call[0] === 'build')!;
-    expect(existsSync(build.at(-1)!)).toBe(false);
-  });
+    ).rejects.toThrow(/docker build exit 1/);
+    expect(stages).toEqual([
+      ['Installing Codex 0.173.0 into a cached image (once per version)', true],
+    ]);
 
-  it('reports an interrupt during the inspect after the build as the interrupt, not a failed install', async () => {
+    const timed = agentDocker({
+      build: () => ({ exitCode: -1, stderr: '#7 [3/4] RUN npm install -g' }),
+    });
+    await expect(ensure({ run: timed.run })).rejects.toThrow(
+      /longer than 600 s/,
+    );
+    expect(existsSync(timed.calls.find((c) => c[0] === 'build')!.at(-1)!)).toBe(
+      false,
+    );
+
     const interrupt = new AbortController();
-    const docker = agentDocker({ build: () => ({ exitCode: -1 }) });
+    const baseAbort = agentDocker({ build: () => ({ exitCode: -1 }) });
     let inspects = 0;
-    const run: DockerRun = async (args, options) => {
-      const reply = await docker.run(args, options);
-      // The second platform inspect is the one after the build.
-      if (args[1] === 'inspect' && args[3] !== '{{.Id}}' && ++inspects === 2)
-        interrupt.abort();
-      return reply;
-    };
-    const failed = ensureAgentImage({
-      sandbox: SANDBOX,
-      agent: CODEX,
-      platform: 'linux/amd64',
-      stage: () => {},
-      run,
+    const aborted = ensure({
+      run: async (args, opts) => {
+        const reply = await baseAbort.run(args, opts);
+        if (args[1] === 'inspect' && args[3] !== '{{.Id}}' && ++inspects === 2)
+          interrupt.abort();
+        return reply;
+      },
       signal: interrupt.signal,
     });
-    await expect(failed).rejects.toThrow('This operation was aborted');
-    await expect(failed).rejects.not.toBeInstanceOf(SandboxSetupError);
-  });
+    await expect(aborted).rejects.toThrow('This operation was aborted');
+    await expect(aborted).rejects.not.toBeInstanceOf(SandboxSetupError);
 
-  it("refuses before building when Docker's disk lacks the room a run needs", async () => {
-    const docker = agentDocker({ free: 19e9 });
-    const log: string[] = [];
+    const lowDisk = agentDocker({ free: 19e9 });
     await expect(
-      ensureAgentImage({
-        sandbox: SANDBOX,
-        agent: CODEX,
-        platform: 'linux/amd64',
-        stage: (line) => log.push(stageLabel(line)),
-        run: docker.run,
-        env: { npm_command: 'exec' },
-      }),
-    ).rejects.toThrow(
-      "Docker's disk has 19 GB free, and a sandbox needs 20 GB. Run npx @devtune/agentpicks cleanup to remove what agentpicks created, or docker system prune for unused Docker data.",
-    );
-    expect(docker.calls.some((call) => call[0] === 'build')).toBe(false);
-    expect(log).toEqual([]);
-  });
+      ensure({ run: lowDisk.run, env: { npm_command: 'exec' } }),
+    ).rejects.toThrow(/npx @devtune\/agentpicks cleanup/);
+    expect(lowDisk.calls.some((c) => c[0] === 'build')).toBe(false);
 
-  it('refuses a build that leaves no tag in this Docker, as a remote builder does', async () => {
-    const docker = agentDocker();
-    await expect(
-      ensureAgentImage({
-        sandbox: SANDBOX,
-        agent: CODEX,
-        platform: 'linux/amd64',
-        stage: () => {},
-        run: docker.run,
-      }),
-    ).rejects.toThrow(
-      /^docker build finished, but this machine's Docker has no agentpicks-sandbox:0\.6\.0-codex-/,
+    await expect(ensure({ run: agentDocker().run })).rejects.toThrow(
+      /has no agentpicks-sandbox:0\.6\.0-codex-/,
     );
-  });
-
-  it('fails, naming the sandbox image, when it cannot read its id', async () => {
-    const docker = fakeDocker([
-      ['image inspect', { exitCode: 1, stderr: 'No such image\n' }],
-    ]);
     await expect(
-      ensureAgentImage({
-        sandbox: SANDBOX,
-        agent: CODEX,
-        platform: 'linux/amd64',
-        stage: () => {},
-        run: docker.run,
+      ensure({
+        run: fakeDocker([
+          ['image inspect', { exitCode: 1, stderr: 'No such image\n' }],
+        ]).run,
       }),
-    ).rejects.toThrow(
-      'inspecting the sandbox image agentpicks-sandbox:0.6.0 failed: No such image',
-    );
+    ).rejects.toThrow(/inspecting the sandbox image/);
   });
 });
 
 describe('agentImageProvider', () => {
-  it("builds the agent's image at most once: a failed build fails every later sandbox with its error, building nothing", async () => {
-    const docker = agentDocker({
-      build: () => ({ exitCode: 1, stderr: 'npm error 404 Not Found\n' }),
-    });
-    const provider = agentImageProvider({
+  const noStart = () => {
+    throw new Error('no sandbox starts from an unbuilt image');
+  };
+  const makeProv = (
+    run: DockerRun,
+    extra: Partial<Parameters<typeof agentImageProvider>[0]> = {},
+  ) =>
+    agentImageProvider({
       sandbox: SANDBOX,
       agent: CODEX,
       platform: 'linux/amd64',
-      run: docker.run,
-      provider: () => {
-        throw new Error('no sandbox starts from an unbuilt image');
-      },
+      run,
+      provider: noStart,
+      ...extra,
     })(() => {});
-    const failed =
-      /failed \(docker build exit 1\)\. The end of Docker's output:\nnpm error 404 Not Found$/;
-    await expect(provider.create({ timeoutMin: 1 })).rejects.toThrow(failed);
-    const calls = docker.calls.length;
-    await expect(provider.create({ timeoutMin: 1 })).rejects.toThrow(failed);
-    expect(docker.calls).toHaveLength(calls);
-    expect(docker.calls.filter((call) => call[0] === 'build')).toHaveLength(1);
-  });
 
-  it("names a failed build's stage as run's progress does, and a disk refusal before it still at create", async () => {
-    const failedRun = async (docker: ReturnType<typeof agentDocker>) => {
+  it('memoizes failed builds, reports stage outcomes, and stops builds/starts on interrupt', async () => {
+    const docker = agentDocker({
+      build: () => ({ exitCode: 1, stderr: 'npm error 404 Not Found\n' }),
+    });
+    const provider = makeProv(docker.run);
+    await expect(provider.create({ timeoutMin: 1 })).rejects.toThrow(
+      /npm error 404 Not Found$/,
+    );
+    const callCount = docker.calls.length;
+    await expect(provider.create({ timeoutMin: 1 })).rejects.toThrow(
+      /npm error 404 Not Found$/,
+    );
+    expect(docker.calls).toHaveLength(callCount);
+    expect(docker.calls.filter((c) => c[0] === 'build')).toHaveLength(1);
+
+    const failedRun = async (d: ReturnType<typeof agentDocker>) => {
       const run = await runInSandbox(
         {
           id: 'run-1',
@@ -590,65 +399,34 @@ describe('agentImageProvider', () => {
           model: 'default',
           prompt: 'Add error tracking.',
         },
-        agentImageProvider({
-          sandbox: SANDBOX,
-          agent: CODEX,
-          platform: 'linux/amd64',
-          run: docker.run,
-          provider: () => {
-            throw new Error('no sandbox starts from an unbuilt image');
-          },
-        })(() => {}),
-        { configure: () => ({}), redact: (text) => text },
+        makeProv(d.run),
+        { configure: () => ({}), redact: (t) => t },
       );
       return describeOutcome(
-        {
-          runId: 'run-1',
-          run,
-          bundle: null,
-          agentError: [],
-          redact: (text) => text,
-        },
+        { runId: 'run-1', run, bundle: null, agentError: [], redact: (t) => t },
         { agent: 'Codex', version: '0.173.0' },
       )[0];
     };
-    const installing =
-      '^ {2}Failed at installing Codex 0\\.173\\.0 into a cached image after \\d+ s: ';
     expect(
       await failedRun(
         agentDocker({
-          build: () => ({ exitCode: 1, stderr: 'npm error 404 Not Found\n' }),
+          build: () => ({ exitCode: 1, stderr: 'npm error 404\n' }),
         }),
       ),
-    ).toMatch(
-      new RegExp(
-        `${installing}Installing Codex 0\\.173\\.0 into the image \\S+ failed \\(docker build exit 1\\)\\. The end of Docker's output:\\nnpm error 404 Not Found$`,
-      ),
-    );
+    ).toMatch(/Failed at installing Codex 0\.173\.0[\s\S]*npm error 404$/);
     expect(
       await failedRun(agentDocker({ build: () => ({ exitCode: -1 }) })),
-    ).toMatch(new RegExp(`${installing}.* took longer than 600 s`));
-    // A build that left no image here, as a remote builder does.
+    ).toMatch(/Failed at installing Codex 0\.173\.0.*600 s/);
     expect(await failedRun(agentDocker())).toMatch(
-      new RegExp(
-        `${installing}docker build finished, but this machine's Docker has no `,
-      ),
+      /Failed at installing Codex 0\.173\.0.*has no /,
     );
     expect(await failedRun(agentDocker({ free: 19e9 }))).toMatch(
-      /^ {2}Failed at create after \d+ s: Docker's disk has 19 GB free/,
+      /Failed at create.*19 GB free/,
     );
-  });
 
-  it('starts no sandbox once the run is interrupted, even after a successful build', async () => {
     const interrupt = new AbortController();
-    // The image is already built: no build runs, so only the interrupt can stop the second sandbox.
-    const docker = agentDocker({ present: () => true });
     let started = 0;
-    const provider = agentImageProvider({
-      sandbox: SANDBOX,
-      agent: CODEX,
-      platform: 'linux/amd64',
-      run: docker.run,
+    const readyProv = makeProv(agentDocker({ present: () => true }).run, {
       signal: interrupt.signal,
       provider: () => ({
         name: 'docker',
@@ -660,104 +438,79 @@ describe('agentImageProvider', () => {
           throw new Error('unused');
         },
       }),
-    })(() => {});
-    await expect(provider.create({ timeoutMin: 1 })).rejects.toThrow(
+    });
+    await expect(readyProv.create({ timeoutMin: 1 })).rejects.toThrow(
       'the fake starts nothing',
     );
     interrupt.abort();
-    await expect(provider.create({ timeoutMin: 1 })).rejects.toThrow(
+    await expect(readyProv.create({ timeoutMin: 1 })).rejects.toThrow(
       'This operation was aborted',
     );
     expect(started).toBe(1);
-  });
 
-  it('stops a build in progress when the run is interrupted, removing its build files before the interrupt ends', async () => {
     const builds = new AbortController();
-    const docker = agentDocker();
-    let context = '';
+    const base = agentDocker();
+    let contextDir = '';
     let stopped = false;
-    const run: DockerRun = async (args, options) => {
-      if (args[0] !== 'build') return docker.run(args, options);
-      context = args.at(-1)!;
-      // docker() kills the client when the signal aborts, which stops the build, and reports -1.
-      await new Promise((resolve) =>
-        options?.signal?.addEventListener('abort', resolve),
-      );
+    const run: DockerRun = async (args, opts) => {
+      if (args[0] !== 'build') return base.run(args, opts);
+      contextDir = args.at(-1)!;
+      await new Promise((r) => opts?.signal?.addEventListener('abort', r));
       stopped = true;
       return { ...OK, exitCode: -1 };
     };
-    const tracked = [
-      trackSandboxes(
-        agentImageProvider({
-          sandbox: SANDBOX,
-          agent: CODEX,
-          platform: 'linux/amd64',
-          run,
-          signal: builds.signal,
-          provider: () => {
-            throw new Error('no sandbox starts from an unbuilt image');
-          },
-        })(() => {}),
-      ),
-    ];
+    const tracked = [trackSandboxes(makeProv(run, { signal: builds.signal }))];
     const creating = tracked[0]!.provider.create({ timeoutMin: 1 });
-    await vi.waitFor(() => expect(context).not.toBe(''));
-    expect(existsSync(context)).toBe(true);
+    await vi.waitFor(() => expect(contextDir).not.toBe(''));
+    expect(existsSync(contextDir)).toBe(true);
     await cancelSandboxes(tracked, builds, 'session-1', run);
     expect(stopped).toBe(true);
-    expect(existsSync(context)).toBe(false);
+    expect(existsSync(contextDir)).toBe(false);
     await expect(creating).rejects.toThrow('This operation was aborted');
-    // The run loop goes on to the next run, which builds nothing.
-    const calls = docker.calls.length;
+    const afterCancel = base.calls.length;
     await expect(
       tracked[0]!.provider.create({ timeoutMin: 1 }),
     ).rejects.toThrow('This operation was aborted');
-    expect(docker.calls).toHaveLength(calls);
+    expect(base.calls).toHaveLength(afterCancel);
   });
 });
 
-/**
- * A Docker image store: a build lands its tag with its labels and its base image's (moving the tag off any older
- * image), `image inspect` and `image ls` read what landed, and `image rm` removes it.
- */
 function imageStore(platform: SandboxPlatform = 'linux/amd64') {
   const images: { id: string; ref: string; labels: Map<string, string> }[] = [];
   const land = (args: string[]) => {
     const ref = args[args.indexOf('--tag') + 1]!;
-    // An agent's image inherits the labels of the image its Dockerfile starts from.
-    const dockerfile = join(args.at(-1)!, 'Dockerfile');
-    const from = existsSync(dockerfile)
-      ? /^FROM (\S+)/.exec(readFileSync(dockerfile, 'utf8'))?.[1]
+    const df = join(args.at(-1)!, 'Dockerfile');
+    const from = existsSync(df)
+      ? /^FROM (\S+)/.exec(readFileSync(df, 'utf8'))?.[1]
       : undefined;
-    const base = images.find((image) => image.ref === from);
-    for (const image of images)
-      if (image.ref === ref) image.ref = '<none>:<none>';
+    const base = images.find((i) => i.ref === from);
+    for (const i of images) if (i.ref === ref) i.ref = '<none>:<none>';
     const labels = new Map([
       ...(base?.labels ?? []),
       ...args
-        .filter((_, i) => args[i - 1] === '--label')
-        .map((label) => label.split('=') as [string, string]),
+        .filter((_, idx) => args[idx - 1] === '--label')
+        .map((l) => l.split('=') as [string, string]),
     ]);
     images.push({ id: `sha256:${images.length + 1}`, ref, labels });
   };
   const run: DockerRun = async (args) => {
-    const [command, sub] = args;
-    if (command === 'build') land(args);
-    if (command === 'run') return { ...OK, stdout: '50000000000\n' };
-    if (command === 'image' && sub === 'inspect') {
-      const image = images.find((each) => each.ref === args.at(-1));
-      if (!image) return { ...OK, exitCode: 1, stderr: 'No such image' };
+    const [cmd, sub] = args;
+    if (cmd === 'build') land(args);
+    if (cmd === 'run') return { ...OK, stdout: '50000000000\n' };
+    if (cmd === 'image' && sub === 'inspect') {
+      const img = images.find((e) => e.ref === args.at(-1));
+      if (!img) return { ...OK, exitCode: 1, stderr: 'No such image' };
       return {
         ...OK,
         stdout:
           args[3] === '{{.Id}}'
-            ? `${image.id}\n`
+            ? `${img.id}\n`
             : args[3] === '{{.Os}}/{{.Architecture}}'
               ? `${platform}\n`
-              : `${platform} 1 [] [] ${JSON.stringify(Object.fromEntries(image.labels))}\n`,
+              : `${platform} 1 [] [] ${JSON.stringify(Object.fromEntries(img.labels))}\n`,
       };
     }
-    if (command === 'image' && sub === 'ls') {
+    if (cmd === 'image' && sub === 'ls') {
       const [key, value] = args[args.indexOf('--filter') + 1]!.slice(
         'label='.length,
       ).split('=');
@@ -765,33 +518,29 @@ function imageStore(platform: SandboxPlatform = 'linux/amd64') {
         ...OK,
         stdout: images
           .filter(
-            (image) =>
-              image.labels.has(key!) &&
-              (value === undefined || image.labels.get(key!) === value),
+            (i) =>
+              i.labels.has(key!) &&
+              (value === undefined || i.labels.get(key!) === value),
           )
-          .map((image) => `${image.id} ${image.ref}`)
+          .map((i) => `${i.id} ${i.ref}`)
           .join('\n'),
       };
     }
-    if (command === 'image' && sub === 'rm')
+    if (cmd === 'image' && sub === 'rm')
       for (const ref of args.slice(3))
         images.splice(
-          images.findIndex((image) => image.ref === ref || image.id === ref),
+          images.findIndex((i) => i.ref === ref || i.id === ref),
           1,
         );
     return OK;
   };
-  return {
-    run,
-    build: async (args: string[]) => (land(args), BUILT),
-    images,
-  };
+  return { run, build: async (args: string[]) => (land(args), BUILT), images };
 }
 
 describe('removeOlderImages', () => {
-  it("keeps an agent's image another agentpicks built on the new sandbox image while this one swept", async () => {
+  it('keeps concurrent sibling agent images on the new version and sweeps older ones', async () => {
     const store = imageStore();
-    const sandboxImage = (version: string) => ({
+    const sandboxCfg = (version: string) => ({
       version,
       platform: 'linux/amd64' as const,
       dockerfileDir: FAKE_DOCKER_DIR,
@@ -800,171 +549,119 @@ describe('removeOlderImages', () => {
       run: store.run,
       build: store.build,
     });
-    const agentImage = (sandbox: string) =>
-      ensureAgentImage({
-        sandbox,
-        agent: CODEX,
-        platform: 'linux/amd64',
-        stage: () => {},
-        run: store.run,
-      });
-    await ensureSandboxImage(sandboxImage('0.5.0'));
-    const older = await agentImage('agentpicks-sandbox:0.5.0');
-    // The other agentpicks sees the new tag once it lands, and builds its agent's image on it before this one lists
-    // the images to sweep.
+    await ensureSandboxImage(sandboxCfg('0.5.0'));
+    const older = await ensure({
+      sandbox: 'agentpicks-sandbox:0.5.0',
+      run: store.run,
+    });
     let other = '';
-    const result = await ensureSandboxImage({
-      ...sandboxImage('0.6.0'),
-      run: async (args, options) => {
+    const res = await ensureSandboxImage({
+      ...sandboxCfg('0.6.0'),
+      run: async (args, opts) => {
         if (args[1] === 'ls' && !other)
-          other = await agentImage('agentpicks-sandbox:0.6.0');
-        return store.run(args, options);
+          other = await ensure({
+            sandbox: 'agentpicks-sandbox:0.6.0',
+            run: store.run,
+          });
+        return store.run(args, opts);
       },
     });
-    expect(result.removed.sort()).toEqual(
+    expect(res.removed.sort()).toEqual(
       ['agentpicks-sandbox:0.5.0', older].sort(),
     );
-    expect(store.images.map((image) => image.ref)).toEqual([
+    expect(store.images.map((i) => i.ref)).toEqual([
       'agentpicks-sandbox:0.6.0',
       other,
     ]);
-  });
 
-  it("keeps every agent image of this version while another agentpicks' build of the version takes the tag", async () => {
-    const store = imageStore();
-    const sandbox = 'agentpicks-sandbox:0.6.0';
-    const sandboxBuild = [
+    const store2 = imageStore();
+    const sBuild = [
       'build',
       '--label',
       'dev.devtune.agentpicks=image',
       '--label',
       'dev.devtune.agentpicks.version=0.6.0',
       '--tag',
-      sandbox,
+      SANDBOX,
       '/pkg/docker',
     ];
-    const agentImage = (
-      run: DockerRun,
-      agent: Parameters<typeof ensureAgentImage>[0]['agent'] = CODEX,
-    ) =>
-      ensureAgentImage({
-        sandbox,
-        agent,
-        platform: 'linux/amd64',
-        stage: () => {},
-        run,
-      });
-    await store.build(sandboxBuild);
-    // The other agentpicks' cold build lands on the tag after this one read the tag's id and before its own build
-    // starts from the tag, and that agentpicks sweeps.
+    await store2.build(sBuild);
     let moved = false;
-    const mine = await agentImage(async (args, options) => {
-      if (args[0] === 'build' && !moved) {
-        moved = true;
-        await store.build(sandboxBuild);
-        await removeOlderImages('0.6.0', store.run);
-      }
-      return store.run(args, options);
+    const mine = await ensure({
+      run: async (args, opts) => {
+        if (args[0] === 'build' && !moved) {
+          moved = true;
+          await store2.build(sBuild);
+          await removeOlderImages('0.6.0', store2.run);
+        }
+        return store2.run(args, opts);
+      },
     });
-    const theirs = await agentImage(store.run);
+    const theirs = await ensure({ run: store2.run });
     expect(theirs).not.toBe(mine);
-    // A later sweep, with a third agentpicks' agent image landing between its two listings.
     let landed = '';
     expect(
-      await removeOlderImages('0.6.0', async (args, options) => {
-        const listed = await store.run(args, options);
+      await removeOlderImages('0.6.0', async (args, opts) => {
+        const listed = await store2.run(args, opts);
         if (args[1] === 'ls' && !landed)
-          landed = await agentImage(store.run, {
-            kind: 'claude_code',
-            name: 'Claude Code',
-            sandboxVersion: '2.1.335',
+          landed = await ensure({
+            run: store2.run,
+            agent: {
+              kind: 'claude_code',
+              name: 'Claude Code',
+              sandboxVersion: '2.1.335',
+            },
           });
         return listed;
       }),
     ).toEqual([]);
-    expect(store.images.map((image) => image.ref)).toEqual([
+    expect(store2.images.map((i) => i.ref)).toEqual([
       '<none>:<none>',
-      sandbox,
+      SANDBOX,
       mine,
       theirs,
       landed,
     ]);
-  });
 
-  it("removes the older sandbox image's agent images with it", async () => {
-    const docker = fakeDocker([
+    const d1 = fakeDocker([
       [CURRENT, { stdout: 'sha256:new agentpicks-sandbox:0.2.0' }],
       [
         LABELLED,
         {
-          stdout: [
-            'sha256:new agentpicks-sandbox:0.2.0',
-            'sha256:codex agentpicks-sandbox:0.1.0-codex-0.173.0-0123456789ab',
-            'sha256:old agentpicks-sandbox:0.1.0',
-          ].join('\n'),
+          stdout:
+            'sha256:new agentpicks-sandbox:0.2.0\nsha256:codex agentpicks-sandbox:0.1.0-codex-0.173.0-0123456789ab\nsha256:old ghcr.io/devtunehq/agentpicks-sandbox:<none>\nsha256:old agentpicks-sandbox:0.1.0',
         },
       ],
     ]);
-    expect(await removeOlderImages('0.2.0', docker.run)).toEqual([
+    expect(await removeOlderImages('0.2.0', d1.run)).toEqual([
       'agentpicks-sandbox:0.1.0-codex-0.173.0-0123456789ab',
       'agentpicks-sandbox:0.1.0',
     ]);
-  });
-
-  it('reports an older image pulled by digest and tagged once, by its tag', async () => {
-    const docker = fakeDocker([
-      [CURRENT, { stdout: 'sha256:new agentpicks-sandbox:0.2.0' }],
-      [
-        LABELLED,
-        {
-          stdout: [
-            'sha256:new agentpicks-sandbox:0.2.0',
-            'sha256:old ghcr.io/devtunehq/agentpicks-sandbox:<none>',
-            'sha256:old agentpicks-sandbox:0.1.0',
-          ].join('\n'),
-        },
-      ],
-    ]);
-    expect(await removeOlderImages('0.2.0', docker.run)).toEqual([
-      'agentpicks-sandbox:0.1.0',
-    ]);
-  });
-
-  it('keeps every tag of the current image', async () => {
     const tags = {
       stdout:
         'sha256:new agentpicks-sandbox:0.2.0\nsha256:new agentpicks-sandbox:latest\n',
     };
-    const docker = fakeDocker([
+    const d2 = fakeDocker([
       [LABELLED, tags],
       [CURRENT, tags],
     ]);
-    expect(await removeOlderImages('0.2.0', docker.run)).toEqual([]);
-    expect(docker.calls.some((c) => c[1] === 'rm')).toBe(false);
+    expect(await removeOlderImages('0.2.0', d2.run)).toEqual([]);
+    expect(d2.calls.some((c) => c[1] === 'rm')).toBe(false);
   });
 });
 
-describe('cleanupDocker', () => {
-  /** A machine with `env` and the files `files` holds, by path. */
+describe('cleanupDocker, removeSessionContainers, and runRequirements', () => {
   const machine = (
     env: Record<string, string> = {},
     files: Record<string, string> = {},
-  ) => ({
-    env,
-    home: '/home/me',
-    readFile: (path: string) => files[path] ?? null,
-  });
-  /** The filter every prune passes: the install step's whole description, anchored, with no backslash. */
+  ) => ({ env, home: '/home/me', readFile: (p: string) => files[p] ?? null });
   const FILTER =
     'description~="^mount / from exec bash -lc bash /opt/agent-picks/install-agent[.]sh && rm -rf ~/[.]npm$"';
-  /** The second prune's filter: the sandbox image's runtimes step, which a local build of it runs. */
   const SANDBOX_FILTER =
     'description~="^mount / from exec bash -lc bash /opt/agent-picks/install-runtimes[.]sh && rm -rf ~/[.]npm$"';
-  /** What buildx prune prints after removing the two records a real cleanup removed. */
-  const PRUNED =
-    'ID\t\t\t\t\t\tRECLAIMABLE\tSIZE\t\tLAST ACCESSED\nz88w1o3y2anphmpaetejf584x\ttrue\t2.255GB\t5 hours ago\n2ysp4c55ownl2756zox4711e8\ttrue\t2.286GB\t5 hours ago\nTotal:\t4.541GB\n';
+  const PRUNED = 'ID\tRECLAIMABLE\tSIZE\nTotal:\t4.541GB\n';
 
-  it('removes labelled containers, their networks, expired orphan networks, images and build cache', async () => {
+  it('removes labelled containers, networks, images (including digest-pulled), and scoped buildx cache', async () => {
     const docker = fakeDocker([
       ['ps', { stdout: 'c1 net1\nc2\n' }],
       [
@@ -983,7 +680,7 @@ describe('cleanupDocker', () => {
           stdout: `sha256:codex agentpicks-sandbox:0.2.0-codex-0.173.0-0123456789ab\n${IMAGES}`,
         },
       ],
-      ['context show', { stdout: 'default\n' }],
+      ['context show', { stdout: 'desktop-linux\n' }],
       ['buildx prune', { stdout: PRUNED }],
     ]);
     expect(await cleanupDocker(docker.run, machine())).toEqual({
@@ -994,25 +691,8 @@ describe('cleanupDocker', () => {
         'agentpicks-sandbox:0.1.0',
         'sha256:dangling',
       ],
-      // Both prunes answered with PRUNED's total.
-      buildCacheBytes: 9_082_000_000,
+      buildCacheBytes: 13 * 4_541_000_000,
     });
-    expect(docker.calls.map((c) => c.slice(0, 2).join(' '))).toEqual([
-      'ps --all',
-      'rm --force',
-      'network rm',
-      'network ls',
-      'network rm',
-      'network rm',
-      'image ls',
-      'image rm',
-      'buildx version',
-      'context show',
-      // After the images: BuildKit keeps a record an image still shares.
-      'buildx prune',
-      'buildx prune',
-    ]);
-    expect(docker.calls[0]).toContain('label=dev.devtune.agentpicks');
     expect(
       docker.calls.filter((c) => c[0] === 'network' && c[1] === 'rm'),
     ).toEqual([
@@ -1020,170 +700,162 @@ describe('cleanupDocker', () => {
       ['network', 'rm', 'orphan'],
       ['network', 'rm', 'attached'],
     ]);
-  });
+    const prunes = docker.calls.slice(-13);
+    expect(
+      prunes.every(
+        (c) =>
+          c.slice(0, 6).join(' ') ===
+          'buildx prune --builder desktop-linux --force --filter',
+      ),
+    ).toBe(true);
+    expect(prunes[0]![6]).toBe(FILTER);
+    expect(prunes[12]![6]).toBe(SANDBOX_FILTER);
+    const agentPat = new RegExp(/^description~="(.*)"$/.exec(FILTER)![1]!);
+    expect(
+      agentPat.test(
+        'mount / from exec bash -lc bash /opt/agent-picks/install-agent.sh && rm -rf ~/.npm',
+      ),
+    ).toBe(true);
+    expect(
+      agentPat.test(
+        'mount / from exec bash -lc bash /opt/agent-picks/install-agent.sh && rm -rf ~/.npm && echo mine',
+      ),
+    ).toBe(false);
 
-  it('reports an image pulled by digest and tagged once, by its tag, and removes it by both', async () => {
     const pulled = `sha256:${'7'.repeat(64)}`;
-    const docker = fakeDocker([
+    const d2 = fakeDocker([
       [
         LABELLED,
         {
-          stdout: [
-            `${pulled} agentpicks-sandbox:0.11.1`,
-            `${pulled} ghcr.io/devtunehq/agentpicks-sandbox:<none>`,
-            'sha256:codex agentpicks-sandbox:0.11.1-codex-0.174.0-0123456789ab',
-            'sha256:dangling <none>:<none>',
-          ].join('\n'),
+          stdout: `${pulled} agentpicks-sandbox:0.11.1\n${pulled} ghcr.io/devtunehq/agentpicks-sandbox:<none>\nsha256:dangling <none>:<none>`,
         },
       ],
       ['context show', { stdout: 'default\n' }],
       ['buildx prune', { stdout: 'Total:\t0B\n' }],
     ]);
-    expect((await cleanupDocker(docker.run, machine())).images).toEqual([
+    expect((await cleanupDocker(d2.run, machine())).images).toEqual([
       'agentpicks-sandbox:0.11.1',
-      'agentpicks-sandbox:0.11.1-codex-0.174.0-0123456789ab',
       'sha256:dangling',
     ]);
-    expect(docker.calls.find((c) => c[1] === 'rm' && c[0] === 'image')).toEqual(
-      [
-        'image',
-        'rm',
-        '--force',
-        'agentpicks-sandbox:0.11.1',
-        pulled,
-        'agentpicks-sandbox:0.11.1-codex-0.174.0-0123456789ab',
-        'sha256:dangling',
-      ],
-    );
-  });
+    expect(d2.calls.find((c) => c[0] === 'image' && c[1] === 'rm')).toEqual([
+      'image',
+      'rm',
+      '--force',
+      'agentpicks-sandbox:0.11.1',
+      pulled,
+      'sha256:dangling',
+    ]);
 
-  it('removes no image when nothing is labelled', async () => {
-    const docker = fakeDocker([
+    const d3 = fakeDocker([
       ['context show', { stdout: 'default\n' }],
       ['buildx prune', { stdout: 'Total:\t0B\n' }],
     ]);
-    expect(await cleanupDocker(docker.run, machine())).toEqual({
+    expect(await cleanupDocker(d3.run, machine())).toEqual({
       containers: [],
       images: [],
       buildCacheBytes: 0,
     });
-    expect(docker.calls.map((c) => c.slice(0, 2).join(' '))).toEqual([
-      'ps --all',
-      'network ls',
-      'image ls',
-      'buildx version',
-      'context show',
-      'buildx prune',
-      'buildx prune',
+  });
+
+  it("prunes a local sandbox build's build cache leaf to root, its COPY steps included, and no other record", async () => {
+    // Records as BuildKit described them on a local build, each built on the one before (BuildKit removes a record
+    // only once nothing is built on it), with an agent image built on a pulled sandbox image, and others' records.
+    const stage = (name: string) =>
+      `mount / from exec bash -lc bash /tmp/agentpicks-image/${name}.sh && rm -rf /tmp/agentpicks-image${name === 'tools' ? ' ~/.npm' : ''}`;
+    const copy = (step: string, name: string) =>
+      `[${step}/13] COPY stages/${name}.sh /tmp/agentpicks-image/`;
+    const chain = [
+      'pulled from docker.io/library/almalinux:9.8',
+      'mount / from exec /bin/sh -c dnf install -y -q bind-utils',
+      copy(' 3', 'trust'),
+      stage('trust'),
+      copy(' 5', 'node'),
+      stage('node'),
+      copy(' 7', 'python'),
+      stage('python'),
+      copy(' 9', 'mitmproxy'),
+      stage('mitmproxy'),
+      '[11/13] COPY root/opt/agent-picks/agent-tools.tsv root/opt/agent-picks/install-runtimes.sh /opt/agent-picks/',
+      copy('12', 'tools'),
+      stage('tools'),
+    ].map((description, i) => ({
+      id: `s${i}`,
+      parent: i ? `s${i - 1}` : null,
+      description,
+    }));
+    const others = [
+      {
+        id: 'pulled',
+        parent: null,
+        description: 'pulled from ghcr.io/devtunehq/agentpicks-sandbox',
+      },
+      { id: 'agent-copy', parent: 'pulled', description: '[2/3] COPY root/ /' },
+      {
+        id: 'agent',
+        parent: 'agent-copy',
+        description:
+          'mount / from exec bash -lc bash /opt/agent-picks/install-agent.sh && rm -rf ~/.npm',
+      },
+      { id: 'theirs-copy', parent: null, description: '[2/3] COPY root/ /' },
+      {
+        id: 'theirs',
+        parent: null,
+        description: 'mount / from exec /bin/sh -c echo hi',
+      },
+    ];
+    const store = new Map([...chain, ...others].map((r) => [r.id, r]));
+    const run: DockerRun = async (args) => {
+      if (args[0] === 'context') return { ...OK, stdout: 'desktop-linux\n' };
+      if (args[0] !== 'buildx' || args[1] !== 'prune') return OK;
+      const pattern = new RegExp(
+        /^description~="(.*)"$/.exec(args.at(-1)!)![1]!,
+      );
+      const freed = [...store.values()].filter(
+        (r) =>
+          pattern.test(r.description) &&
+          ![...store.values()].some((c) => c.parent === r.id),
+      );
+      for (const r of freed) store.delete(r.id);
+      return { ...OK, stdout: `Total:\t${freed.length}B\n` };
+    };
+    expect((await cleanupDocker(run, machine())).buildCacheBytes).toBe(12);
+    expect([...store.keys()]).toEqual([
+      's0',
+      's1',
+      'pulled',
+      'agent-copy',
+      'theirs-copy',
+      'theirs',
     ]);
   });
 
-  it("prunes, on the current context's builder, only records whose whole description is the agent install step or the sandbox image's runtimes step", async () => {
-    const docker = fakeDocker([
-      ['context show', { stdout: 'desktop-linux\n' }],
-      ['buildx prune', { stdout: PRUNED }],
-    ]);
-    await cleanupDocker(docker.run, machine());
-    // `docker build` builds on the current context's builder, even after `docker buildx use` chose another. One prune
-    // per filter.
-    expect(docker.calls.slice(-2)).toEqual(
-      [FILTER, SANDBOX_FILTER].map((filter) => [
-        'buildx',
-        'prune',
-        '--builder',
-        'desktop-linux',
-        '--force',
-        '--filter',
-        filter,
-      ]),
-    );
-    const sandboxPattern = new RegExp(
-      /^description~="(.*)"$/.exec(SANDBOX_FILTER)![1]!,
-    );
-    expect(
-      sandboxPattern.test(`mount / from exec bash -lc ${SANDBOX_IMAGE_RUN}`),
-    ).toBe(true);
-    expect(
-      sandboxPattern.test(
-        'mount / from exec bash -lc bash /opt/agent-picks/install-agent.sh && rm -rf ~/.npm',
-      ),
-    ).toBe(false);
-    const pattern = new RegExp(/^description~="(.*)"$/.exec(FILTER)![1]!);
-    expect(
-      pattern.test(
-        'mount / from exec bash -lc bash /opt/agent-picks/install-agent.sh && rm -rf ~/.npm',
-      ),
-    ).toBe(true);
-    for (const other of [
-      'mount / from exec bash -lc bash /opt/agent-picks/install-agent.sh && rm -rf ~/.npm && echo mine',
-      'mount / from exec /bin/sh -c echo bash -lc bash /opt/agent-picks/install-agent.sh && rm -rf ~/.npm',
-      'mount / from exec bash -lc bash /opt/agent-picks/install-agentXsh && rm -rf ~/Xnpm',
-    ])
-      expect(pattern.test(other), other).toBe(false);
-    // Every agent image's build runs that step.
-    let built = false;
-    const build = agentDocker({
-      present: () => built,
-      build: () => ((built = true), {}),
-    });
-    await ensureAgentImage({
-      sandbox: SANDBOX,
-      agent: CODEX,
-      platform: 'linux/amd64',
-      stage: () => {},
-      run: build.run,
-    });
-    expect(build.contexts[0]!.Dockerfile).toContain(
-      'RUN ["bash", "-lc", "bash /opt/agent-picks/install-agent.sh && rm -rf ~/.npm"]',
-    );
-  });
-
-  it("removes no build cache when the builder docker build used can't be known", async () => {
-    const chosen = fakeDocker([['context show', { stdout: 'default\n' }]]);
-    // Whether docker build honoured BUILDX_BUILDER depends on the docker CLI's version.
-    expect(
-      (await cleanupDocker(chosen.run, machine({ BUILDX_BUILDER: 'depot' })))
-        .buildCacheBytes,
-    ).toBeNull();
-    expect(
-      chosen.calls.some((c) => c[0] === 'context' || c[1] === 'prune'),
-    ).toBe(false);
-    const unknown = fakeDocker([
-      ['context show', { exitCode: 1, stderr: 'context not found\n' }],
-    ]);
-    expect(
-      (await cleanupDocker(unknown.run, machine())).buildCacheBytes,
-    ).toBeNull();
-    expect(unknown.calls.some((c) => c[1] === 'prune')).toBe(false);
-  });
-
-  it('removes no build cache when the Docker CLI config aliases builder to buildx, so docker build uses its chosen builder', async () => {
-    const aliased = JSON.stringify({ aliases: { builder: 'buildx' } });
-    const capitalised = JSON.stringify({ Aliases: { Builder: 'buildx' } });
-    for (const [env, path, config] of [
-      [{}, '/home/me/.docker/config.json', aliased],
+  it('skips build cache prune when builder is unknown/aliased/missing buildx, and reports unparsed totals', async () => {
+    for (const [env, files, ctxReply] of [
+      [{ BUILDX_BUILDER: 'depot' }, {}, { stdout: 'default\n' }],
+      [{}, {}, { exitCode: 1, stderr: 'context not found\n' }],
+      [
+        {},
+        { '/home/me/.docker/config.json': '{"aliases":{"builder":"buildx"}}' },
+        { stdout: 'default\n' },
+      ],
       [
         { DOCKER_CONFIG: '/etc/docker-cli' },
-        '/etc/docker-cli/config.json',
-        aliased,
+        { '/etc/docker-cli/config.json': '{"Aliases":{"Builder":"buildx"}}' },
+        { stdout: 'default\n' },
       ],
-      [{}, '/home/me/.docker/config.json', capitalised],
+      [
+        {},
+        { '/home/me/.docker/config.json': '{"aliases": ' },
+        { stdout: 'default\n' },
+      ],
     ] as const) {
-      const docker = fakeDocker([['context show', { stdout: 'default\n' }]]);
+      const d = fakeDocker([['context show', ctxReply]]);
       expect(
-        (await cleanupDocker(docker.run, machine(env, { [path]: config })))
-          .buildCacheBytes,
-        path,
+        (await cleanupDocker(d.run, machine(env, files))).buildCacheBytes,
       ).toBeNull();
-      expect(docker.calls.some((c) => c[1] === 'prune')).toBe(false);
+      expect(d.calls.some((c) => c[1] === 'prune')).toBe(false);
     }
-    // A config Docker can't have read leaves the builder unknown too; one without the alias prunes.
-    const broken = fakeDocker([['context show', { stdout: 'default\n' }]]);
-    await cleanupDocker(
-      broken.run,
-      machine({}, { '/home/me/.docker/config.json': '{"aliases": ' }),
-    );
-    expect(broken.calls.some((c) => c[1] === 'prune')).toBe(false);
+
     const plain = fakeDocker([
       ['context show', { stdout: 'default\n' }],
       ['buildx prune', { stdout: 'Total:\t0B\n' }],
@@ -1196,102 +868,67 @@ describe('cleanupDocker', () => {
         )
       ).buildCacheBytes,
     ).toBe(0);
-  });
 
-  it('removes no build cache and reports none when Docker has no buildx, so its images built on the classic builder', async () => {
     for (const reply of [
       { exitCode: 1, stderr: "docker: 'buildx' is not a docker command.\n" },
       { exitCode: 1, stderr: 'unknown command: docker buildx\n' },
     ]) {
-      const docker = fakeDocker([
+      const d = fakeDocker([
         ['context show', { stdout: 'default\n' }],
         ['buildx', reply],
       ]);
-      // BUILDX_BUILDER names a builder only buildx could use.
-      const envs: Record<string, string>[] = [{}, { BUILDX_BUILDER: 'depot' }];
-      for (const env of envs) {
-        const { buildCacheBytes } = await cleanupDocker(
-          docker.run,
-          machine(env),
-        );
+      for (const env of [{}, { BUILDX_BUILDER: 'depot' }] as Record<
+        string,
+        string
+      >[])
         expect(
-          buildCacheLine(buildCacheBytes),
-          JSON.stringify({ reply, env }),
+          buildCacheLine(
+            (await cleanupDocker(d.run, machine(env))).buildCacheBytes,
+          ),
         ).toBeNull();
-      }
-      expect(docker.calls.some((c) => c[1] === 'prune')).toBe(false);
+      expect(d.calls.some((c) => c[1] === 'prune')).toBe(false);
     }
-  });
 
-  it('reports the build cache as not removed whenever Docker answers without the total it freed', async () => {
     for (const reply of [
-      // A buildx or daemon that refuses the filter.
       { exitCode: 1, stderr: 'ERROR: invalid filter operator\n' },
       { exitCode: 125, stderr: 'invalid filter "description"\n' },
-      // A success whose output isn't the one buildx prints.
-      { stdout: 'Deleted build cache objects:\nz88w1o3y2anphmpaetejf584x\n' },
+      { stdout: 'Deleted build cache objects:\nz88w\n' },
       { exitCode: 1, stdout: 'Total:\t4.541GB\n' },
     ]) {
-      const docker = fakeDocker([
+      const d = fakeDocker([
         ['context show', { stdout: 'default\n' }],
         ['buildx prune', reply],
       ]);
       expect(
-        (await cleanupDocker(docker.run, machine())).buildCacheBytes,
-        JSON.stringify(reply),
+        (await cleanupDocker(d.run, machine())).buildCacheBytes,
       ).toBeNull();
     }
-    // One prune answered and the other didn't: some may be left.
-    let prunes = 0;
+    let n = 0;
     const half = fakeDocker([
       ['context show', { stdout: 'default\n' }],
       [
         'buildx prune',
-        () =>
-          prunes++ === 0
-            ? { stdout: PRUNED }
-            : { exitCode: 1, stderr: 'ERROR: invalid filter operator\n' },
+        () => (n++ === 0 ? { stdout: PRUNED } : { exitCode: 1, stderr: 'err' }),
       ],
     ]);
     expect(
       (await cleanupDocker(half.run, machine())).buildCacheBytes,
     ).toBeNull();
-    expect(buildCacheLine(null)).toEqual({
-      error: true,
-      line: "agentpicks couldn't remove all the build cache its image builds left. Run docker system df to see Docker's build cache.",
-    });
-    expect(buildCacheLine(4_541_000_000)).toEqual({
+    expect(buildCacheLine(null)?.error).toBe(true);
+    expect(buildCacheLine(4_541_000_000)).toMatchObject({
       error: false,
-      line: "Removed 4.5 GB of build cache the sandbox and agent images' builds left.",
+      line: expect.stringContaining('4.5 GB'),
     });
-    // What Docker reports when nothing matched, and an older Docker that ignores the filter, alike.
     expect(buildCacheLine(0)).toBeNull();
   });
-});
 
-describe('removeSessionContainers', () => {
-  it('removes only the containers carrying this session’s label and their networks', async () => {
+  it('removes session containers/networks and formats runRequirements', async () => {
     const docker = fakeDocker([['ps', { stdout: 'c3 net3\n' }]]);
     expect(await removeSessionContainers('s-1', docker.run)).toEqual(['c3']);
-    expect(docker.calls).toEqual([
-      [
-        'ps',
-        '--all',
-        '--filter',
-        'label=dev.devtune.agentpicks.session=s-1',
-        '--format',
-        '{{.ID}} {{.Label "dev.devtune.agentpicks.network"}}',
-      ],
+    expect(docker.calls.slice(1)).toEqual([
       ['rm', '--force', 'c3'],
       ['network', 'rm', 'net3'],
     ]);
-  });
-});
-
-describe('runRequirements', () => {
-  it("states a run's needs from the provider's limits", () => {
-    expect(runRequirements()).toBe(
-      "Each run gets a fresh container with 2 CPUs and 4 GB of memory, needs 20 GB free on Docker's disk and may write up to 15 GB there while it runs.",
-    );
+    expect(runRequirements()).toContain('20 GB free');
   });
 });

@@ -376,7 +376,7 @@ const FAILED_STEPS: Record<NonNullable<BundleCheck['failureKind']>, string> = {
 };
 
 /** Up to three files by name, then how many more: `a.js, b.js, c.js and 2 more`. */
-function fileList(files: string[]) {
+export function fileList(files: string[]) {
   const named = files.slice(0, 3);
   const rest = files.length - named.length;
   const last = rest > 0 ? `${rest} more` : named.pop()!;

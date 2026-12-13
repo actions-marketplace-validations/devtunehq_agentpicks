@@ -39,7 +39,7 @@ export const DEFAULT_TEST_KEY_HEADER = 'Authorization';
 
 /**
  * The shape of a key's variable name: a capital, then up to 63 capitals, digits and underscores. The same set as
- * DevTune's `public.agent_pick_test_key_name_valid` (apps/web/supabase/schemas/99-agent-picks.sql), which these
+ * DevTune's `public.agent_pick_test_key_name_valid` (apps/web/supabase/schemas/099-agent-picks.sql), which these
  * three exports mirror as data.
  */
 export const TEST_KEY_NAME_PATTERN = '^[A-Z][A-Z0-9_]{0,63}$';

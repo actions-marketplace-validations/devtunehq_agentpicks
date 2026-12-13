@@ -80,8 +80,8 @@ cat > package.json <<'JSON'
   "name": "agent-picks-tools",
   "private": true,
   "dependencies": {
-    "@anthropic-ai/claude-code": "2.1.295",
-    "@openai/codex": "0.162.0",
+    "@anthropic-ai/claude-code": "2.1.346",
+    "@openai/codex": "0.177.3",
     "pnpm": "10.34.6"
   }
 }
@@ -279,6 +279,9 @@ for i in $(seq 1 40); do (exec 3<>/dev/tcp/127.0.0.1/18080) 2>/dev/null && break
 
 export HTTPS_PROXY=http://127.0.0.1:18080 HTTP_PROXY=http://127.0.0.1:18080 https_proxy=http://127.0.0.1:18080 http_proxy=http://127.0.0.1:18080
 export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
+# Node's native fetch ignores the proxy variables unless this is set, so the agent's app and
+# scripts would otherwise reach the network without appearing in requests.jsonl.
+export NODE_USE_ENV_PROXY=1
 export NODE_EXTRA_CA_CERTS=$S/mitm/mitmproxy-ca-cert.pem SSL_CERT_FILE=$S/bundle.pem REQUESTS_CA_BUNDLE=$S/bundle.pem CURL_CA_BUNDLE=$S/bundle.pem
 export NPM_CONFIG_CAFILE=$S/bundle.pem GIT_SSL_CAINFO=$S/bundle.pem
 # The rest of the CA variables Vercel Sandbox sets, set the same everywhere so the agent

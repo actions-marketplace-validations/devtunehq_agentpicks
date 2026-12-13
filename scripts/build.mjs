@@ -2,12 +2,17 @@
  * ABOUTME: Bundles the agentpicks CLI into one runnable CommonJS file, dist/cli.js, with its
  * dependencies inlined except the native file-lock addon, and marks it executable.
  */
+import { readFileSync } from 'node:fs';
 import { chmod } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
 import { build } from 'esbuild';
 
 const outfile = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
+const startersPackBase64 = readFileSync(
+  fileURLToPath(new URL('../src/locks/starters.pack.gz', import.meta.url)),
+).toString('base64');
+
 await build({
   entryPoints: [fileURLToPath(new URL('../src/cli.ts', import.meta.url))],
   bundle: true,
@@ -19,6 +24,13 @@ await build({
   mainFields: ['module', 'main'],
   // A native addon can't be inlined; npm installs it beside the CLI as a dependency.
   external: ['fs-native-extensions'],
+  // Inline the gzipped starter bundle so dist/cli.js stays a single self-contained file,
+  // and provide CommonJS require as a Node 20.0-20.15 fallback for process.getBuiltinModule.
+  define: {
+    __AGENTPICKS_NODE_REQUIRE__: 'require',
+    __AGENTPICKS_STARTERS_PACK_GZ_BASE64__: JSON.stringify(startersPackBase64),
+    'import.meta.url': 'undefined',
+  },
   outfile,
   banner: { js: '#!/usr/bin/env node' },
   legalComments: 'linked',

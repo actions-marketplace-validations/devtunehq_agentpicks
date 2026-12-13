@@ -7,7 +7,8 @@
  * its result on the command's output. With test keys, the verifier trusts the run's relay before its setup and,
  * once the agent's sandbox is gone and the dependencies are installed, is routed through it as the agent's sandbox
  * was, so the check's calls are the only ones the relay credits to the check. The verifier is destroyed on every
- * path. What can't be checked this way reads Unmeasured, with why.
+ * path. What can't be checked this way reads Unmeasured, with why. A hosted run's after phase takes the same steps on
+ * its own provider, as durable steps, from the pieces exported here (`@devtune/agentpicks/verifier`).
  */
 
 import { lockedStarter } from '../assets/locked-starter';
@@ -29,7 +30,12 @@ import {
 } from '../assets/verifier-scripts';
 import { entryBytes } from '../locks/locked-files';
 import type { Sandbox, SandboxProvider } from '../sandbox/provider';
-import { reinstallPlan, type TreeManifests } from './dependency-sources';
+import {
+  reinstallPlan,
+  type ReinstallDecision,
+  type ReinstallPlan,
+  type TreeManifests,
+} from './dependency-sources';
 import { SETUP_TIMEOUT_SEC } from './limits';
 import {
   setupCommand,
@@ -43,10 +49,10 @@ import {
   type CheckPhaseRead,
   type SuccessCheckDefinition,
 } from './success-check';
-import { TreeFilter } from './tree-filter';
+import { TreeFilter, type UntrustedTree } from './tree-filter';
 
 /** The app directory, in the agent's sandbox and the verifier alike. */
-const APP = '/work/app';
+export const AGENT_APP = '/work/app';
 /** How long copying the agent's tree into the verifier may take. */
 export const COPY_TIMEOUT_SEC = 300;
 /** How long the reinstall of the agent's dependencies may take in the verifier. */
@@ -130,6 +136,7 @@ export async function runVerifiedCheck({
   try {
     verifier = await provider.create({
       timeoutMin: verifierMinutes(definition),
+      check: true,
     });
   } catch {
     await agentBox.destroy();
@@ -138,10 +145,7 @@ export async function runVerifiedCheck({
   try {
     const ready = await prepareVerifier(verifier, job, relay);
     if (ready) stage("Copying the agent's files for the check");
-    const filter = new TreeFilter(
-      'app',
-      definition.dependsOn.map((dependency) => dependency.path),
-    );
+    const filter = verifierTreeFilter(definition);
     const copied = ready && (await copyTree(agentBox, verifier, filter));
     await agentBox.destroy();
     if (!ready) return unmeasured(VERIFIER_UNMEASURED.started);
@@ -150,7 +154,7 @@ export async function runVerifiedCheck({
       verifier,
       definition,
       filter.pythonPackages(),
-      job.repository ? null : starterPythonLock(job.environment.starter),
+      verifierStarterLock(job),
       stage,
       relay,
     );
@@ -193,7 +197,7 @@ async function copyTree(
   if (!agentBox.copyTreeTo) return false;
   try {
     return await agentBox.copyTreeTo(
-      APP,
+      AGENT_APP,
       verifier,
       VERIFY_ROOT,
       COPY_TIMEOUT_SEC,
@@ -205,12 +209,75 @@ async function copyTree(
   }
 }
 
-/** The test app's own hashed Python lock, which its setup installs the .venv from; null for one without. */
-function starterPythonLock(starter: string): string | null {
-  const lock = lockedStarter(starter).locks.find(
+/**
+ * The filter the agent's tree passes through on its way into the verifier: the definition's hashed files pass
+ * wherever they are. `untrusted` caps a stream the agent's own sandbox wrote, as a hosted copy reads.
+ */
+export function verifierTreeFilter(
+  definition: SuccessCheckDefinition,
+  untrusted: UntrustedTree | null = null,
+): TreeFilter {
+  return new TreeFilter(
+    'app',
+    definition.dependsOn.map((dependency) => dependency.path),
+    untrusted,
+  );
+}
+
+/**
+ * The test app's own hashed Python lock, which its setup installs the .venv from; null for one without, and for the
+ * customer's repository.
+ */
+export function verifierStarterLock(job: SandboxRunJob): string | null {
+  if (job.repository) return null;
+  const lock = lockedStarter(job.environment.starter).locks.find(
     (entry) => entry.path === 'requirements.lock',
   );
   return lock?.kind === 'file' ? entryBytes(lock).toString('utf8') : null;
+}
+
+/**
+ * Decides the reinstall from the imported tree, reading nothing in it runs: `pythonPackages` is what the copy read of
+ * the agent's .venv, `starterLock` the test app's own Python lock (`verifierStarterLock`).
+ */
+export async function planReinstall(
+  verifier: Sandbox,
+  pythonPackages: string | null,
+  starterLock: string | null,
+): Promise<ReinstallDecision> {
+  return reinstallPlan(
+    await readManifests(verifier, pythonPackages),
+    starterLock,
+  );
+}
+
+/** Whether `plan` reinstalls anything. */
+export function reinstalls(plan: ReinstallPlan): boolean {
+  return Boolean(plan.node || plan.gems?.length || plan.python);
+}
+
+/** Why the check reads Unmeasured when the reinstall exited `exitCode`, naming the step that failed when it can. */
+export function reinstallUnmeasured(exitCode: number): string {
+  return VERIFIER_UNMEASURED.reinstall(REINSTALL_FAILURES[exitCode]);
+}
+
+/**
+ * The after phase's files in the verifier, its steps run by the step user in `stepEnv` (`checkStepEnv` of the
+ * reinstall's plan), and the kill deadline its command runs under.
+ */
+export function verifiedCheckAssets(
+  definition: SuccessCheckDefinition,
+  stepEnv: Record<string, string>,
+) {
+  const [limits, custom] = definitionLimits(definition);
+  return {
+    assets: successCheckAssets(definition, 'after', limits, custom, {
+      user: CHECK_USER,
+      env: stepEnv,
+    }),
+    timeoutSec: successCheckCommand('after', limits.limitSec, custom?.limitSec)
+      .timeoutSec,
+  };
 }
 
 /**
@@ -231,36 +298,22 @@ async function checkInVerifier(
   try {
     const imported = await verifier.exec(IMPORT_TREE_COMMAND);
     if (imported.exitCode !== 0) return unmeasured(VERIFIER_UNMEASURED.moved);
-    const decision = reinstallPlan(
-      await readManifests(verifier, pythonPackages),
-      starterLock,
-    );
+    const decision = await planReinstall(verifier, pythonPackages, starterLock);
     if ('refused' in decision) return unmeasured(decision.refused);
     const { plan } = decision;
-    if (plan.node || plan.gems?.length || plan.python)
-      stage("Reinstalling the agent's dependencies");
+    if (reinstalls(plan)) stage("Reinstalling the agent's dependencies");
     const installed = await verifier.exec(reinstallCommand(plan), {
       timeoutSec: REINSTALL_TIMEOUT_SEC,
     });
     if (installed.exitCode !== 0)
-      return unmeasured(
-        VERIFIER_UNMEASURED.reinstall(REINSTALL_FAILURES[installed.exitCode]),
-      );
+      return unmeasured(reinstallUnmeasured(installed.exitCode));
     stage('Checking what the agent left');
-    const [limits, custom] = definitionLimits(definition);
-    for (const asset of successCheckAssets(
+    const { assets, timeoutSec } = verifiedCheckAssets(
       definition,
-      'after',
-      limits,
-      custom,
-      { user: CHECK_USER, env: checkStepEnv(plan) },
-    ))
-      await verifier.writeFile(asset.path, asset.content);
-    const { timeoutSec } = successCheckCommand(
-      'after',
-      limits.limitSec,
-      custom?.limitSec,
+      checkStepEnv(plan),
     );
+    for (const asset of assets)
+      await verifier.writeFile(asset.path, asset.content);
     if (relay) {
       try {
         await relay.route(verifier);
@@ -292,7 +345,7 @@ async function readManifests(
   const names = listed.stdout.split('\n').filter(Boolean);
   const present = new Set(names);
   const text = async (name: string) =>
-    present.has(name) ? verifier.readFile(`/work/app/${name}`) : null;
+    present.has(name) ? verifier.readFile(`${AGENT_APP}/${name}`) : null;
   // npm ci reads npm-shrinkwrap.json over package-lock.json.
   const shrinkwrap = await text('npm-shrinkwrap.json');
   const packageLock =

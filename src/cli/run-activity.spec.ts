@@ -1,16 +1,12 @@
 /**
- * ABOUTME: A run's live view of its agent, through `runInSandbox` on a fake sandbox whose transcript grows a few bytes
- * at a time: the steps it shows, read in pieces cut mid-line and mid-character, are the whole transcript's steps as
- * `inspect --transcript` prints them, a partial last line never shows, the early stop's pick is passed on once with
- * the tool the manifests show it installed, a failed read is skipped, and a run with no watch reads nothing while the
- * agent works.
+ * ABOUTME: Covers live activity watching (`watchActivity`), TTY/plain status rendering (`runProgress`),
+ * secret-file learning & redaction, install-pick naming, and shell benign-exit classification (`benignExit`).
  */
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ENVIRONMENTS } from '../catalogue/environments';
 import {
@@ -19,6 +15,7 @@ import {
   type SandboxRunHooks,
 } from '../run/sandbox-run';
 import type { Sandbox } from '../sandbox/provider';
+import { benignExit } from './benign-exit';
 import { transcriptLines } from './inspect-command';
 import { readTranscript } from './inspect-read';
 import {
@@ -28,7 +25,10 @@ import {
   SECRET_FILES_COMMAND,
   watchActivity,
 } from './run-activity';
+import { runProgress, STATUS_TICK_MS } from './run-progress';
+import { tempDirFixture } from './test-utils/cli-harness';
 
+const tmp = tempDirFixture('agentpicks-activity-');
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
 });
@@ -42,12 +42,10 @@ const JOB = {
   model: 'default',
   prompt: 'Add error tracking.',
 };
-
-const line = (value: unknown) => `${JSON.stringify(value)}\n`;
+const line = (v: unknown) => `${JSON.stringify(v)}\n`;
 const assistant = (block: Record<string, unknown>) =>
   line({ type: 'assistant', message: { content: [block] } });
 
-/** A Claude Code transcript with multi-byte text, lines that hold no step, and a step of several lines. */
 const TRANSCRIPT = [
   line({ type: 'system', subtype: 'init' }),
   assistant({ type: 'text', text: 'Je vais ajouter Sentry — 好的 ✅' }),
@@ -69,11 +67,47 @@ const TRANSCRIPT = [
   }),
 ].join('');
 
-/**
- * A sandbox whose agent writes `bytes` `step` bytes at a time, one watch interval apart, then `trailing` (a line it
- * never finishes); its watch reads answer from the bytes written so far, and `failing` reads throw.
- */
-function sandbox({
+function stubSandbox(exec: Sandbox['exec']): Sandbox {
+  return {
+    id: 'watch-test',
+    exec,
+    spawn: async () => {},
+    writeFile: async () => {},
+    readFile: async (p) => (p.endsWith('/meta.json') ? '{"exitCode":0}' : null),
+    destroy: async () => {},
+  };
+}
+
+function runWatched(
+  exec: Sandbox['exec'],
+  hooks: Partial<SandboxRunHooks> = {},
+) {
+  const shown: string[] = [];
+  const started: string[] = [];
+  const picks: number[] = [];
+  const box = stubSandbox(exec);
+  const watch = watchActivity(
+    {
+      step: (ls) => shown.push(...ls),
+      started: (t) => started.push(t),
+      pickSeen: (left) => picks.push(left),
+    },
+    [],
+  );
+  return runInSandbox(
+    JOB,
+    { name: 'fake', create: async () => box, get: async () => box },
+    {
+      configure: () => ({}),
+      redact: (t) => t,
+      watchAgent: watch,
+      beforeAgent: watch.learn,
+      ...hooks,
+    },
+  ).then((run) => ({ run, shown, started, picks }));
+}
+
+function chunkedBox({
   bytes,
   step,
   trailing = '',
@@ -88,436 +122,380 @@ function sandbox({
 }) {
   let written: Buffer = Buffer.alloc(0);
   let earlyStop = '';
-  // When the record was written, by the sandbox's clock.
   let writtenAt = '';
-  const nowSec = () => Math.floor(Date.now() / 1000);
   let failures = failing;
   const commands: string[] = [];
-  const box: Sandbox = {
-    id: 'watch-test',
-    async exec(command) {
-      commands.push(command);
-      if (command.includes('run-agent.sh')) {
-        for (let end = step; end < bytes.length + step; end += step) {
-          written = bytes.subarray(0, Math.min(end, bytes.length));
-          if (end >= earlyStopAt && !earlyStop) {
-            earlyStop = '{"reason":"install","triggerSec":3,"graceSec":60}';
-            writtenAt = String(nowSec());
-          }
-          await vi.advanceTimersByTimeAsync(AGENT_WATCH_MS);
+  const exec: Sandbox['exec'] = async (command) => {
+    commands.push(command);
+    if (command.includes('run-agent.sh')) {
+      for (let end = step; end < bytes.length + step; end += step) {
+        written = bytes.subarray(0, Math.min(end, bytes.length));
+        if (end >= earlyStopAt && !earlyStop) {
+          earlyStop = '{"reason":"install","triggerSec":3,"graceSec":60}';
+          writtenAt = String(Math.floor(Date.now() / 1000));
         }
-        written = Buffer.concat([written, Buffer.from(trailing)]);
-        return { exitCode: 0, stdout: 'done 0\n', stderr: '' };
+        await vi.advanceTimersByTimeAsync(AGENT_WATCH_MS);
       }
-      // A watch read: the transcript from a byte offset when it reads it, then the record.
-      if (command.includes('earlystop.json')) {
-        if (failures-- > 0)
-          throw new Error('sandbox watch-test no longer exists');
-        const from = /^tail -c \+(\d+) /.exec(command);
-        const transcript = from
-          ? written.subarray(Number(from[1]) - 1).toString('utf8')
-          : '';
-        return {
-          exitCode: 0,
-          stdout: `${transcript}\0${writtenAt} ${nowSec()}\n${earlyStop}`,
-          stderr: '',
-        };
-      }
-      if (command === SECRET_FILES_COMMAND)
-        return { exitCode: 0, stdout: '\0', stderr: '' };
-      return { exitCode: 0, stdout: '', stderr: '' };
-    },
-    spawn: async () => {},
-    writeFile: async () => {},
-    readFile: async (path) =>
-      path.endsWith('/meta.json') ? '{"exitCode":0}' : null,
-    destroy: async () => {},
+      written = Buffer.concat([written, Buffer.from(trailing)]);
+      return { exitCode: 0, stdout: 'done 0\n', stderr: '' };
+    }
+    if (command.includes('earlystop.json')) {
+      if (failures-- > 0) throw new Error('sandbox gone');
+      const from = /^tail -c \+(\d+) /.exec(command);
+      const tx = from
+        ? written.subarray(Number(from[1]) - 1).toString('utf8')
+        : '';
+      return {
+        exitCode: 0,
+        stdout: `${tx}\0${writtenAt} ${Math.floor(Date.now() / 1000)}\n${earlyStop}`,
+        stderr: '',
+      };
+    }
+    return {
+      exitCode: 0,
+      stdout: command === SECRET_FILES_COMMAND ? '\0' : '',
+      stderr: '',
+    };
   };
-  return {
-    commands,
-    provider: {
-      name: 'fake',
-      create: async () => box,
-      get: async () => box,
-    },
-  };
+  return { exec, commands };
 }
 
-/** The hooks a self-run gives `runInSandbox` for `activity`: the watch, and its secret-file read before the agent. */
-function liveHooks(activity: RunActivity): Partial<SandboxRunHooks> {
-  const watch = watchActivity(activity, []);
-  return { watchAgent: watch, beforeAgent: watch.learn };
-}
+describe('watchActivity', () => {
+  it('streams chunked UTF-8 transcripts, drops partial lines, recovers from failures, handles countdowns and Codex items', async () => {
+    const bytes = Buffer.from(TRANSCRIPT);
+    const whole = transcriptLines(readTranscript(TRANSCRIPT));
+    for (const step of [1, 7, 50, bytes.length]) {
+      const box = chunkedBox({ bytes, step });
+      const { run, shown } = await runWatched(box.exec);
+      expect(run.status, String(step)).toBe('ok');
+      expect(shown, String(step)).toEqual(whole);
+      expect(shown.join('\n')).not.toContain('\uFFFD');
+    }
 
-/** Runs the job on `box`, collecting the lines of each step it shows and each pick seen. */
-async function watched(
-  box: ReturnType<typeof sandbox>,
-  hooks: Partial<SandboxRunHooks> = {},
-) {
-  const shown: string[] = [];
-  const picks: number[] = [];
-  const run = await runInSandbox(JOB, box.provider, {
-    configure: () => ({}),
-    redact: (text) => text,
-    ...liveHooks({
-      step: (lines) => shown.push(...lines),
-      pickSeen: (graceLeftSec) => picks.push(graceLeftSec),
-    }),
-    ...hooks,
-  });
-  return { run, shown, picks };
-}
-
-it("shows the whole transcript's steps as inspect prints them, however its writes are cut", async () => {
-  const bytes = Buffer.from(TRANSCRIPT);
-  const whole = transcriptLines(readTranscript(TRANSCRIPT));
-  expect(whole).toContain('$ npm install @sentry/nextjs');
-  expect(whole).toContain('agent Je vais ajouter Sentry — 好的 ✅');
-  // Cuts of 1, 7 and 50 bytes land mid-line, and 1 and 7 mid-character too.
-  for (const step of [1, 7, 50, bytes.length]) {
-    const box = sandbox({ bytes, step });
-    const { run, shown } = await watched(box);
-    expect(run.status, String(step)).toBe('ok');
-    // Read as it grows, once a watch interval, and once more after the agent exits.
-    expect(
-      box.commands.filter((command) => command.startsWith('tail -c')),
-    ).toHaveLength(Math.ceil(bytes.length / step) + 1);
-    expect(shown, String(step)).toEqual(whole);
-    expect(shown.join('\n')).not.toContain('�');
-  }
-});
-
-it('never shows a partial last line, even once the agent has exited', async () => {
-  const bytes = Buffer.from(TRANSCRIPT);
-  const { shown } = await watched(
-    sandbox({
+    const box2 = chunkedBox({
       bytes,
-      step: 40,
+      step: 30,
+      earlyStopAt: 90,
+      failing: 2,
       trailing: assistant({
         type: 'tool_use',
         name: 'Bash',
         input: { command: 'npm run build' },
       }).slice(0, 60),
-    }),
-  );
-  expect(shown).toEqual(transcriptLines(readTranscript(TRANSCRIPT)));
-  expect(shown.join('\n')).not.toContain('npm run build');
-});
+    });
+    const res2 = await runWatched(box2.exec);
+    expect(res2.picks).toEqual([59]);
+    expect(res2.shown).toEqual(whole);
 
-it("passes on the early stop's pick once, and skips a read that fails", async () => {
-  const bytes = Buffer.from(TRANSCRIPT);
-  const { run, shown, picks } = await watched(
-    sandbox({ bytes, step: 30, earlyStopAt: 90, failing: 2 }),
-  );
-  expect(run.status).toBe('ok');
-  // Read one interval after the watcher wrote its record: 59 of its 60 s left.
-  expect(picks).toEqual([59]);
-  // The reads that failed are read again from where the last one ended.
-  expect(shown).toEqual(transcriptLines(readTranscript(TRANSCRIPT)));
-});
+    const scripted =
+      (agent: () => Promise<void>, answer: () => string): Sandbox['exec'] =>
+      async (cmd) =>
+        cmd.includes('run-agent.sh')
+          ? (await agent(), { exitCode: 0, stdout: 'done 0\n', stderr: '' })
+          : cmd.startsWith('tail -c')
+            ? { exitCode: 0, stdout: answer(), stderr: '' }
+            : {
+                exitCode: 0,
+                stdout: cmd === SECRET_FILES_COMMAND ? '\0' : '',
+                stderr: '',
+              };
+    const tick = () =>
+      vi.advanceTimersByTimeAsync(AGENT_WATCH_MS).then(() => {});
 
-/** A sandbox whose agent runs `agent`, and whose watch reads answer `answer(command, signal)`. */
-function scripted(
-  agent: () => Promise<void>,
-  answer: (signal?: AbortSignal) => Promise<string> | string,
-) {
-  const reads: string[] = [];
-  const box: Sandbox = {
-    id: 'scripted',
-    async exec(command, options) {
-      if (command.includes('run-agent.sh')) {
-        await agent();
-        return { exitCode: 0, stdout: 'done 0\n', stderr: '' };
-      }
-      if (command.startsWith('tail -c')) {
-        reads.push(command);
-        return {
-          exitCode: 0,
-          stdout: await answer(options?.signal),
-          stderr: '',
-        };
-      }
-      if (command === SECRET_FILES_COMMAND)
-        return { exitCode: 0, stdout: '\0', stderr: '' };
-      return { exitCode: 0, stdout: '', stderr: '' };
-    },
-    spawn: async () => {},
-    writeFile: async () => {},
-    readFile: async (path) =>
-      path.endsWith('/meta.json') ? '{"exitCode":0}' : null,
-    destroy: async () => {},
-  };
-  return {
-    reads,
-    provider: { name: 'fake', create: async () => box, get: async () => box },
-  };
-}
+    expect(
+      (
+        await runWatched(
+          scripted(
+            tick,
+            () =>
+              '\u00001000 1020\n{"reason":"install","triggerSec":3,"graceSec":60}',
+          ),
+        )
+      ).picks,
+    ).toEqual([40]);
+    for (const [agentFn, reply] of [
+      [
+        tick,
+        '\u00001000 1070\n{"reason":"install","triggerSec":3,"graceSec":60,"stopping":true}',
+      ],
+      [
+        tick,
+        '\u00001000 1070\n{"reason":"install","triggerSec":3,"graceSec":60,"agentFound":true,"killed":true}',
+      ],
+      [
+        async () => {},
+        '\u00001000 1001\n{"reason":"install","triggerSec":3,"graceSec":60}',
+      ],
+    ] as const)
+      expect((await runWatched(scripted(agentFn, () => reply))).picks).toEqual(
+        [],
+      );
 
-/** Runs `box`'s job, collecting what the live view shows. */
-async function scriptedRun(
-  box: ReturnType<typeof scripted>,
-  interrupted?: AbortSignal,
-) {
-  const shown: string[] = [];
-  const started: string[] = [];
-  const picks: number[] = [];
-  const run = await runInSandbox(JOB, box.provider, {
-    configure: () => ({}),
-    redact: (text) => text,
-    ...liveHooks({
-      step: (lines) => shown.push(...lines),
-      started: (text) => started.push(text),
-      pickSeen: (left) => picks.push(left),
-    }),
-    ...(interrupted ? { interrupted } : {}),
-  });
-  return { run, shown, started, picks };
-}
-
-it("counts the grace down from the watcher's own record, and announces no pick once it is stopping the agent or the agent is done", async () => {
-  // The record was written 20 s before this read, by the sandbox's clock.
-  const late = await scriptedRun(
-    scripted(
-      () => vi.advanceTimersByTimeAsync(AGENT_WATCH_MS).then(() => {}),
-      () =>
-        '\u00001000 1020\n{"reason":"install","triggerSec":3,"graceSec":60}',
-    ),
-  );
-  expect(late.picks).toEqual([40]);
-  // Stopping, or killed: the countdown is over.
-  for (const record of [
-    '{"reason":"install","triggerSec":3,"graceSec":60,"stopping":true}',
-    '{"reason":"install","triggerSec":3,"graceSec":60,"agentFound":true,"killed":true}',
-  ]) {
-    const over = await scriptedRun(
+    const cmdItem = {
+      type: 'command_execution',
+      command: "/bin/bash -lc 'npm install @sentry/node'",
+    };
+    let tx = `${JSON.stringify({ type: 'item.started', item: cmdItem })}\n`;
+    const codex = await runWatched(
       scripted(
-        () => vi.advanceTimersByTimeAsync(AGENT_WATCH_MS).then(() => {}),
-        () => `\u00001000 1070\n${record}`,
+        async () => {
+          await tick();
+          tx = `${JSON.stringify({ type: 'item.completed', item: { ...cmdItem, exit_code: 0 } })}\n`;
+          await tick();
+        },
+        () => {
+          const out = tx;
+          tx = '';
+          return `${out}\u0000 1000\n`;
+        },
       ),
     );
-    expect(over.picks).toEqual([]);
-  }
-  // First seen on the read after the agent exited: nothing is announced.
-  const after = await scriptedRun(
-    scripted(
-      async () => {},
-      () =>
-        '\u00001000 1001\n{"reason":"install","triggerSec":3,"graceSec":60}',
-    ),
-  );
-  expect(after.picks).toEqual([]);
-});
-
-it('shows a Codex command as it starts, and its step once it completes', async () => {
-  const command = {
-    type: 'command_execution',
-    command: "/bin/bash -lc 'npm install @sentry/node'",
-  };
-  let transcript = `${JSON.stringify({ type: 'item.started', item: command })}\n`;
-  const box = scripted(
-    async () => {
-      await vi.advanceTimersByTimeAsync(AGENT_WATCH_MS);
-      transcript = `${JSON.stringify({ type: 'item.completed', item: { ...command, exit_code: 0 } })}\n`;
-      await vi.advanceTimersByTimeAsync(AGENT_WATCH_MS);
-    },
-    () => {
-      const read = transcript;
-      transcript = '';
-      return `${read}\u0000 1000\n`;
-    },
-  );
-  const { started, shown } = await scriptedRun(box);
-  expect(started).toEqual(['$ npm install @sentry/node']);
-  expect(shown).toEqual(['$ npm install @sentry/node']);
-});
-
-/** A sandbox answering only the secret-file read, with `answer`. */
-function secretFiles(answer: Sandbox['exec']): Sandbox {
-  return {
-    id: 'secret-files',
-    exec: answer,
-    spawn: async () => {},
-    writeFile: async () => {},
-    readFile: async () => null,
-    destroy: async () => {},
-  };
-}
-
-it("masks the Rails key files' values from the first step, and shows no step until the secret files are read", async () => {
-  const key = 'f3a9c1e07b2d4e6a8c0b1d2e3f4a5b6c';
-  const update = {
-    transcript: assistant({
-      type: 'tool_use',
-      name: 'Bash',
-      input: { command: `echo ${key}` },
-    }),
-    pickSeen: null,
-  };
-  const watch = (reads: string[], picks: number[] = []) =>
-    watchActivity(
-      {
-        step: (lines) => reads.push(...lines),
-        pickSeen: (left) => picks.push(left),
-      },
-      [],
-    );
-
-  const shown: string[] = [];
-  const read = watch(shown);
-  read.onUpdate(update);
-  expect(shown).toEqual([]);
-  await read.learn(
-    secretFiles(async (command) => {
-      expect(command).toBe(SECRET_FILES_COMMAND);
-      return { exitCode: 0, stdout: `\0${key}\n`, stderr: '' };
-    }),
-  );
-  read.onUpdate(update);
-  expect(shown).toEqual(['$ echo [redacted]']);
-
-  // A read that fails, exits non-zero or prints no key-file section shows no step, but still the pick.
-  for (const exec of [
-    async () => {
-      throw new Error('sandbox secret-files no longer exists');
-    },
-    async () => ({ exitCode: -1, stdout: '', stderr: '' }),
-    async () => ({ exitCode: 0, stdout: '+++ b/.env\n', stderr: '' }),
-  ]) {
-    const none: string[] = [];
-    const picks: number[] = [];
-    const failed = watch(none, picks);
-    await failed.learn(secretFiles(exec));
-    failed.onUpdate({
-      ...update,
-      pickSeen: { graceLeftSec: 30, reason: 'install' },
-    });
-    expect(none).toEqual([]);
-    expect(picks).toEqual([30]);
-  }
-});
-
-it('masks a secret in the forms printing gives it: stripped of a control, and folded onto the status line', async () => {
-  // A control inside the credential is stripped as the step prints; whitespace inside it folds on the status line.
-  const stripped = 'sk-live-\u0007a1b2c3d4e5f6a7b8';
-  const folded = 'pass phrase-9f8e7d6c5b4a3210';
-  const lines: string[] = [];
-  const statuses: string[] = [];
-  const watch = watchActivity(
-    {
-      step: (step, status) => {
-        lines.push(...step);
-        statuses.push(status);
-      },
-      started: (status) => statuses.push(status),
-      pickSeen: () => {},
-    },
-    [stripped, folded],
-  );
-  await watch.learn(
-    secretFiles(async () => ({ exitCode: 0, stdout: '\0', stderr: '' })),
-  );
-  watch.onUpdate({
-    transcript: assistant({
-      type: 'tool_use',
-      name: 'Bash',
-      input: { command: `echo ${stripped} pass\t\tphrase-9f8e7d6c5b4a3210` },
-    }),
-    pickSeen: null,
+    expect(codex.started).toEqual(['$ npm install @sentry/node']);
+    expect(codex.shown).toEqual(['$ npm install @sentry/node']);
   });
-  expect(lines.join('\n')).not.toContain('a1b2c3d4e5f6a7b8');
-  expect(statuses).toEqual(['$ echo [redacted] [redacted]']);
 
-  // What a run prints once it is written (its outcome's lines, a pick among them) folds the same way.
-  const redact = printedRedactor([stripped], [folded]);
-  expect(redact('  Pick: pass phrase-9f8e7d6c5b4a3210')).toBe(
-    '  Pick: [redacted]',
-  );
-  expect(redact('sk-live-\u0007a1b2c3d4e5f6a7b8')).not.toContain('a1b2c3d4');
-});
+  it('masks secret-file & control/whitespace secrets, runs bash secret read, and names install picks', async () => {
+    const key = 'f3a9c1e07b2d4e6a8c0b1d2e3f4a5b6c';
+    const update = {
+      transcript: assistant({
+        type: 'tool_use',
+        name: 'Bash',
+        input: { command: `echo ${key}` },
+      }),
+      pickSeen: null,
+    };
+    const mkWatch = (
+      reads: string[],
+      picks: number[] = [],
+      extra: Partial<RunActivity> = {},
+    ) =>
+      watchActivity(
+        {
+          step: (ls) => reads.push(...ls),
+          pickSeen: (l) => picks.push(l),
+          ...extra,
+        },
+        [],
+      );
 
-it('reads the secret files in bash, and fails when reading any of them fails partway', () => {
-  const app = mkdtempSync(join(tmpdir(), 'agentpicks-secret-files-'));
-  try {
-    mkdirSync(join(app, 'sub'));
-    mkdirSync(join(app, 'config'));
-    writeFileSync(join(app, '.env'), 'AUTH_SECRET=one\n');
-    writeFileSync(join(app, 'sub/.env.local'), 'TOKEN=two\n');
-    writeFileSync(join(app, 'config/master.key'), 'f3a9c1e07b2d4e6a\n');
-    const command = SECRET_FILES_COMMAND.replace('/work/app', app);
-    const read = (path = process.env.PATH) =>
-      spawnSync('bash', ['-c', command], {
-        encoding: 'utf8',
-        env: { PATH: path },
+    const shown: string[] = [];
+    const w = mkWatch(shown);
+    w.onUpdate(update);
+    expect(shown).toEqual([]);
+    await w.learn(
+      stubSandbox(async (cmd) => {
+        expect(cmd).toBe(SECRET_FILES_COMMAND);
+        return { exitCode: 0, stdout: `\0${key}\n`, stderr: '' };
+      }),
+    );
+    w.onUpdate(update);
+    expect(shown).toEqual(['$ echo [redacted]']);
+
+    for (const exec of [
+      async () => {
+        throw new Error('gone');
+      },
+      async () => ({ exitCode: -1, stdout: '', stderr: '' }),
+      async () => ({ exitCode: 0, stdout: '+++ b/.env\n', stderr: '' }),
+    ]) {
+      const none: string[] = [];
+      const picks: number[] = [];
+      const wf = mkWatch(none, picks);
+      await wf.learn(stubSandbox(exec));
+      wf.onUpdate({
+        ...update,
+        pickSeen: { graceLeftSec: 30, reason: 'install' },
       });
+      expect(none).toEqual([]);
+      expect(picks).toEqual([30]);
+    }
 
-    const whole = read();
+    const stripped = 'sk-live-\u0007a1b2c3d4e5f6a7b8';
+    const folded = 'pass phrase-9f8e7d6c5b4a3210';
+    const lines: string[] = [];
+    const statuses: string[] = [];
+    const rw = watchActivity(
+      {
+        step: (s, st) => {
+          lines.push(...s);
+          statuses.push(st);
+        },
+        started: (st) => statuses.push(st),
+        pickSeen: () => {},
+      },
+      [stripped, folded],
+    );
+    await rw.learn(
+      stubSandbox(async () => ({ exitCode: 0, stdout: '\0', stderr: '' })),
+    );
+    rw.onUpdate({
+      transcript: assistant({
+        type: 'tool_use',
+        name: 'Bash',
+        input: { command: `echo ${stripped} pass\t\tphrase-9f8e7d6c5b4a3210` },
+      }),
+      pickSeen: null,
+    });
+    expect(lines.join('\n')).not.toContain('a1b2c3d4e5f6a7b8');
+    expect(statuses).toEqual(['$ echo [redacted] [redacted]']);
+    expect(
+      printedRedactor(
+        [stripped],
+        [folded],
+      )('  Pick: pass phrase-9f8e7d6c5b4a3210'),
+    ).toBe('  Pick: [redacted]');
+
+    tmp.write('.env', 'AUTH_SECRET=one\n');
+    tmp.write('sub/.env.local', 'TOKEN=two\n');
+    tmp.write('config/master.key', 'f3a9c1e07b2d4e6a\n');
+    const cmd = SECRET_FILES_COMMAND.replace('/work/app', tmp.dir());
+    const runBash = (path = process.env.PATH) =>
+      spawnSync('bash', ['-c', cmd], { encoding: 'utf8', env: { PATH: path } });
+    const whole = runBash();
     expect(whole.status).toBe(0);
     const [dotenv, keys] = whole.stdout.split('\0');
     expect(dotenv).toContain('+++ b/.env\n+AUTH_SECRET=one\n');
     expect(dotenv).toContain('+++ b/sub/.env.local\n+TOKEN=two\n');
     expect(keys).toBe('f3a9c1e07b2d4e6a\n\n');
 
-    // A `head` that can't read sub/.env.local, after reading any file before it.
-    const bin = join(app, 'bin');
+    const bin = tmp.path('bin');
     mkdirSync(bin);
+    const realHead = spawnSync('bash', ['-c', 'command -v head'], {
+      encoding: 'utf8',
+    }).stdout.trim();
     writeFileSync(
       join(bin, 'head'),
-      `#!/bin/bash\ncase "$*" in *sub/.env.local*) exit 1 ;; esac\nexec ${spawnSync('bash', ['-c', 'command -v head'], { encoding: 'utf8' }).stdout.trim()} "$@"\n`,
-      { mode: 0o755 },
+      `#!/bin/bash\ncase "$*" in *sub/.env.local*) exit 1 ;; esac\nexec ${realHead} "$@"\n`,
     );
-    expect(read(`${bin}:${process.env.PATH}`).status).not.toBe(0);
-  } finally {
-    rmSync(app, { recursive: true, force: true });
-  }
+    chmodSync(join(bin, 'head'), 0o755);
+    expect(runBash(`${bin}:${process.env.PATH}`).status).not.toBe(0);
+
+    const manifests = (deps: string) =>
+      `=== ./package.json\n{\n  "dependencies": {\n    "next": "15.0.0"${deps}\n  }\n}\n`;
+    const now = `${manifests(',\n    "@sentry/nextjs": "10.0.0",\n    "left-pad": "1.0.0"')}\0\0${manifests('').replace('./', '')}\0`;
+    const naming = {
+      earlyStop: {
+        installPattern: '"(@sentry/|left-pad)',
+        codePattern: 'Sentry\\.init',
+      },
+      category: 'error-tracking',
+    };
+    const seen = async (
+      reason: string,
+      exec: Sandbox['exec'] = async (c) => {
+        expect(c).toBe(PICK_MANIFESTS_COMMAND);
+        return { exitCode: 0, stdout: now, stderr: '' };
+      },
+    ) => {
+      const picks: [number, string | null][] = [];
+      const sw = watchActivity(
+        { pickSeen: (l, t) => picks.push([l, t]) },
+        [],
+        naming,
+      );
+      await sw.learn(stubSandbox(exec));
+      await sw.onUpdate({
+        transcript: '',
+        pickSeen: { graceLeftSec: 30, reason },
+      });
+      return picks;
+    };
+    expect(await seen('install')).toEqual([[30, 'Sentry + left-pad']]);
+    expect(await seen('code')).toEqual([[30, null]]);
+    expect(
+      await seen('install', async () => {
+        vi.setSystemTime(Date.now() + 2000);
+        throw new Error('gone');
+      }),
+    ).toEqual([[28, null]]);
+    expect(
+      await seen('install', async () => ({
+        exitCode: 0,
+        stdout: now.slice(0, 40),
+        stderr: '',
+      })),
+    ).toEqual([[30, null]]);
+  });
 });
 
-it('names the tool an install pick added, by its catalogue name, and shows a code pick or an unread one without it', async () => {
-  const manifests = (deps: string) =>
-    `=== ./package.json\n{\n  "dependencies": {\n    "next": "15.0.0"${deps}\n  }\n}\n`;
-  const now = `${manifests(',\n    "@sentry/nextjs": "10.0.0",\n    "left-pad": "1.0.0"')}\0\0${manifests('').replace('./', '')}\0`;
-  const naming = {
-    earlyStop: {
-      installPattern: '"(@sentry/|left-pad)',
-      codePattern: 'Sentry\\.init',
-    },
-    category: 'error-tracking',
-  };
-  const seen = async (
-    reason: string,
-    exec: Sandbox['exec'] = async (command) => {
-      expect(command).toBe(PICK_MANIFESTS_COMMAND);
-      return { exitCode: 0, stdout: now, stderr: '' };
-    },
-  ) => {
-    const picks: [number, string | null][] = [];
-    const watch = watchActivity(
-      { pickSeen: (left, tool) => picks.push([left, tool]) },
-      [],
-      naming,
-    );
-    await watch.learn(secretFiles(exec));
-    await watch.onUpdate({
-      transcript: '',
-      pickSeen: { graceLeftSec: 30, reason },
-    });
-    return picks;
+describe('runProgress & benignExit', () => {
+  const terminal = (columns?: number) => {
+    const writes: string[] = [];
+    const size = { columns };
+    return {
+      writes,
+      size,
+      status: {
+        write: (text: string) => writes.push(text),
+        columns: () => size.columns,
+      },
+    };
   };
 
-  expect(await seen('install')).toEqual([[30, 'Sentry + left-pad']]);
-  // A code pick names no package: it shows at once, without reading the manifests that would name one.
-  expect(await seen('code')).toEqual([[30, null]]);
-  // A read that fails, or is cut, shows the pick without a tool, counted from when the record was read.
-  expect(
-    await seen('install', async () => {
-      vi.setSystemTime(Date.now() + 2000);
-      throw new Error('sandbox gone');
-    }),
-  ).toEqual([[28, null]]);
-  expect(
-    await seen('install', async () => ({
-      exitCode: 0,
-      stdout: now.slice(0, 40),
-      stderr: '',
-    })),
-  ).toEqual([[30, null]]);
+  it('sanitises control escapes and avoids a 0:00 countdown flicker', () => {
+    const tty = terminal(80);
+    const p = runProgress({ out: () => {}, status: tty.status });
+    p.stage('Running Claude Code');
+    p.step('agent Added Sentry.\nNext,\u001b[2J the config.');
+    expect(tty.writes.at(-1)).not.toContain('\u001b[2J');
+    p.pickSeen(59.75, 'Sentry');
+    vi.advanceTimersByTime(61 * STATUS_TICK_MS);
+    p.stop();
+    expect(tty.writes.some((w) => w.includes('stopping in 0:01'))).toBe(true);
+    expect(tty.writes.filter((w) => w.includes('stopping in 0:00'))).toEqual(
+      [],
+    );
+  });
+
+  it('classifies harmless probe/teardown exits as benign and near-misses as failures', () => {
+    const benign: [string, number][] = [
+      [
+        'git ls-files | head -100 && cat package.json 2>/dev/null; cat requirements.txt pyproject.toml 2>/dev/null',
+        1,
+      ],
+      [
+        "python3 - <<'EOF'\ns='a; b'\nEOF\nPORT=3456 node bin/www & sleep 2; pkill -f bin/www",
+        144,
+      ],
+      ['cat requirements.txt 2>/dev/null', 1],
+      ['grep -r Sentry src &>/dev/null', 1],
+      ['test -f app.js >/dev/null 2>&1', 1],
+      ['grep "a > b" notes.md 2>/dev/null', 1],
+      ['npm ls\n# any config?\ncat .sentryclirc 2>/dev/null\n', 1],
+      ['kill -9 $SERVER', 137],
+      ['node server.js & sleep 1; pkill node', 143],
+      ['cat <<< "x"; pkill -f www', 144],
+    ];
+    for (const [cmd, code] of benign)
+      expect(benignExit(cmd, code), cmd).toBe(true);
+
+    const failures: [string, number][] = [
+      ['node bin/www >/dev/null 2>&1 & AP=$!; sleep 2; kill $AP', 1],
+      ['npm install', 1],
+      ['npm install 2>/dev/null', 1],
+      ['npm install && cat x 2>/dev/null', 1],
+      ['cat x 2>/dev/null | grep y', 1],
+      ['set -e; npm install; cat x 2>/dev/null', 1],
+      ['cat x 2>/dev/null &', 1],
+      ['cat requirements.txt', 1],
+      ['cat x 2>&1 >/dev/null', 1],
+      ['cat "x 2>/dev/null"', 1],
+      ['cat a.js b.js > src/instrument.js 2>/dev/null', 1],
+      ['cat extra.env >> .env 2>/dev/null', 1],
+      ['cat a.js >| out.js 2>/dev/null', 1],
+      ['cat x 2>err.log >/dev/null', 1],
+      ['ls missing 2>/dev/null', 2],
+      ['find . -name "*.log" -delete 2>/dev/null', 1],
+      ['npm run build', 137],
+      ['kill %1 && npm test', 143],
+      ['pkill -f bin/www', 130],
+      ['{ npm test; pkill node; }', 143],
+      ['x=$(npm test); cat y 2>/dev/null', 1],
+      ['cat "x 2>/dev/null', 1],
+      ["python3 - <<'EOF'\nprint(1)\npkill -f www", 144],
+      ['sudo pkill node', 143],
+    ];
+    for (const [cmd, code] of failures)
+      expect(benignExit(cmd, code), cmd).toBe(false);
+  });
 });

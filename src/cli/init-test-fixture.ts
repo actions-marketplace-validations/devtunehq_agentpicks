@@ -12,7 +12,7 @@ import { fakeHost } from './fake-host';
 import type { HostIo } from './host';
 import { main, type CliContext } from './main';
 
-export const ANTHROPIC_KEY = 'sk-ant-api03-secret-value-000000';
+const ANTHROPIC_KEY = 'sk-ant-api03-secret-value-000000';
 
 /** Claude Code installed and signed in; Codex installed without a key, so not signed in. */
 export const MACHINE = () =>

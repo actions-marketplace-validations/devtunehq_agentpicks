@@ -20,8 +20,9 @@ import { UNPACK_FN } from '../assets/static-scripts';
 import {
   entryBytes,
   packEntries,
+  packLockedStarters,
   parsePackedEntries,
-  renderLockedStarterModule,
+  unpackLockedStarters,
   type LockedEntry,
   type LockedStarter,
 } from './locked-files';
@@ -54,29 +55,58 @@ const entries: LockedEntry[] = [
   { path: 'CLAUDE.md', kind: 'link', target: 'nested/deep/tricky.txt' },
 ];
 
-/** Evaluates a rendered module's `LOCKED` value, as the TypeScript compiler would read it. */
-function evaluate(source: string): LockedStarter {
-  const body = source
-    .replace(/^import type .*$/m, '')
-    .replace('export const LOCKED: LockedStarter =', 'return');
-  return new Function(body)() as LockedStarter;
-}
-
 describe('locked files', () => {
   it('parses what it packs, keeping text as text and binary as base64', () => {
     const parsed = parsePackedEntries(packEntries(entries));
     expect(parsed).toEqual(entries);
   });
 
-  it('renders a module whose literals hold the exact bytes', () => {
-    const source = renderLockedStarterModule('demo', {
-      files: entries,
-      locks: [entries[1]!],
+  it('packs and unpacks starters deterministically with deduplicated content and exact bytes', () => {
+    const repeatedLarge = Array.from(
+      { length: 200 },
+      (_, i) =>
+        `  "pkg-${i}": { "version": "1.0.${i}", "integrity": "sha512-abc" },`,
+    ).join('\n');
+    const starters: Record<string, LockedStarter> = {
+      beta: {
+        files: [
+          ...entries,
+          {
+            path: 'package-lock.json',
+            kind: 'file',
+            executable: false,
+            text: `${repeatedLarge}\n  "extra": "beta"\n`,
+          },
+        ],
+        locks: [entries[1]!],
+      },
+      alpha: {
+        files: [
+          ...entries,
+          {
+            path: 'package-lock.json',
+            kind: 'file',
+            executable: false,
+            text: `${repeatedLarge}\n  "extra": "alpha"\n`,
+          },
+        ],
+        locks: [],
+      },
+    };
+    const packed1 = packLockedStarters(starters);
+    const packed2 = packLockedStarters({
+      alpha: starters.alpha!,
+      beta: starters.beta!,
     });
-    const back = evaluate(source);
-    expect(back.files).toEqual(entries);
-    expect(back.locks).toEqual([entries[1]]);
-    const file = back.files.find((e) => e.path === 'nested/deep/tricky.txt');
+    expect(packed1.equals(packed2)).toBe(true);
+    expect(packed1.readUInt32LE(4)).toBe(0);
+    expect(packed1[9]).toBe(3);
+
+    const unpacked = unpackLockedStarters(packed1);
+    expect(unpacked).toEqual(starters);
+    const file = unpacked.beta!.files.find(
+      (e) => e.path === 'nested/deep/tricky.txt',
+    );
     expect(file && file.kind === 'file' && entryBytes(file).toString()).toBe(
       tricky,
     );

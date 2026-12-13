@@ -1,8 +1,9 @@
 /**
  * ABOUTME: The build context of the published sandbox image, one per architecture: the shipped Dockerfile's base, then
- * one runtimes layer (setup.sh's trust-store edits, Node, Python, the agent-tools lock and a checksum-pinned
- * mitmproxy binary), with no agent's own install and no mitmproxy CA. Its recipe hash is the sha256 of the context,
- * which the release labels the image with and a local build of the same recipe can compute.
+ * the runtimes install (setup.sh's trust-store edits, Node, Python, a checksum-pinned mitmproxy binary and the
+ * agent-tools lock) as one layer per stage, ordered from least to most often changed, with no agent's own install and
+ * no mitmproxy CA. Its recipe hash is the sha256 of the context, which the release labels the image with and a local
+ * build of the same recipe can compute.
  */
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -17,14 +18,63 @@ import { SANDBOX_ROOT } from '../assets/script';
 import { agentImageInstallScript, SETUP_SH } from '../assets/static-scripts';
 import { packEntries } from '../locks/locked-files';
 
-/** The script the runtimes layer's `RUN` executes. */
+/**
+ * The whole runtimes install as one script: setup.sh's install steps with no agent, then the mitmproxy step. The
+ * stages run it in slices; the image keeps it at this path, as the single-step build left it.
+ */
 export const SANDBOX_IMAGE_INSTALL_SH = `${SANDBOX_ROOT}/install-runtimes.sh`;
 
 /**
- * The runtimes layer's command. BuildKit describes the step's cache record by it, and no other build runs it, so it
- * names the build cache a local build of this recipe leaves, apart from the agent images' install step.
+ * The one install step agentpicks built the sandbox image with before it built it in stages. BuildKit describes that
+ * step's cache record by it, so `cleanup` and `doctor` still find the record a local build of that recipe left.
  */
-export const SANDBOX_IMAGE_RUN = `bash ${SANDBOX_IMAGE_INSTALL_SH} && rm -rf ~/.npm`;
+export const SINGLE_STEP_SANDBOX_IMAGE_RUN = `bash ${SANDBOX_IMAGE_INSTALL_SH} && rm -rf ~/.npm`;
+
+/** Where the build copies each stage's script; the stage removes the directory, so no stage script stays in the image. */
+const STAGE_DIR = '/tmp/agentpicks-image';
+
+/**
+ * The install's stages in build order, from least to most often changed, each its own image layer: with a build cache,
+ * a change to one stage rebuilds that stage and the ones after it, and reuses the layers before it.
+ */
+export const SANDBOX_IMAGE_STAGES = [
+  'trust',
+  'node',
+  'python',
+  'mitmproxy',
+  'tools',
+] as const;
+export type SandboxImageStage = (typeof SANDBOX_IMAGE_STAGES)[number];
+
+/**
+ * A stage's `RUN` command, which also removes its script, and for the agent tools npm's cache. BuildKit describes the
+ * stage's cache record by it, and no other build runs it.
+ */
+export function sandboxImageStageRun(stage: SandboxImageStage): string {
+  return `bash ${STAGE_DIR}/${stage}.sh && rm -rf ${STAGE_DIR}${stage === 'tools' ? ' ~/.npm' : ''}`;
+}
+
+/** The agent tools' lock and the whole install script, as the context holds them. */
+const TOOLS_LOCK = `root${SANDBOX_ROOT}/agent-tools.tsv`;
+const INSTALL = `root${SANDBOX_IMAGE_INSTALL_SH}`;
+
+/** A step the stages add to the base Dockerfile: a `COPY` of its sources and destination, or a stage's `RUN`. */
+export type SandboxImageStep = { copy: string } | { run: string };
+
+/**
+ * The steps the stages add to the base Dockerfile, in build order: each stage's script copied in, then run, with the
+ * agent tools' lock and the whole install script copied in before the tools stage. Each is its own build cache record,
+ * built on the one before it, so together they are the build cache a local build of this recipe leaves beyond the
+ * base Dockerfile's.
+ */
+export const SANDBOX_IMAGE_STEPS: readonly SandboxImageStep[] =
+  SANDBOX_IMAGE_STAGES.flatMap((stage) => [
+    ...(stage === 'tools'
+      ? [{ copy: `${TOOLS_LOCK} ${INSTALL} ${SANDBOX_ROOT}/` }]
+      : []),
+    { copy: `stages/${stage}.sh ${STAGE_DIR}/` },
+    { run: sandboxImageStageRun(stage) },
+  ]);
 
 /** The mitmproxy release setup.sh downloads, and each architecture's tarball checksum (mitmproxy publishes none). */
 export const MITMPROXY_VERSION = '12.2.3';
@@ -56,28 +106,106 @@ function mitmproxyStep(architecture: SandboxArchitecture): string {
   ].join('\n');
 }
 
+/** The index of `marker` in `text`, which must hold it exactly once. */
+function onlyIndex(text: string, marker: string): number {
+  const at = text.indexOf(marker);
+  if (at < 0 || text.includes(marker, at + 1))
+    throw new Error(
+      `the sandbox image's install script doesn't hold ${JSON.stringify(marker)} exactly once`,
+    );
+  return at;
+}
+
 /**
- * The context for `architecture`, from the base Dockerfile shipped in the package (`docker/Dockerfile`). Its runtimes
- * script is setup.sh's own install steps as an agent image runs them (`agentImageInstallScript`), with no agent, then
- * the mitmproxy step.
+ * The shell state the install script has set by the time its later stages start, restated at the top of each: errexit,
+ * `S` and its directory. The trust stage, setup.sh's own opening, sets each of them.
+ */
+export const STAGE_PRELUDE = `#!/usr/bin/env bash
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+S=${SANDBOX_ROOT}
+cd $S
+`;
+
+/**
+ * setup.sh's install steps (`agentImageInstallScript`) cut into stages, in their own order, at three points: after the
+ * trust store (setup.sh's install-start marker), before Python (its python-build-standalone comment) and after the
+ * runtimes' profile script is sourced. Each stage after the first gets `STAGE_PRELUDE`, and every stage after Node also
+ * gets Node's `fetch` definition; the agent tools find npm on the PATH the login shell running them reads from that
+ * profile script. Throws when a cut point or `fetch` isn't found exactly once or the cuts are out of order, so a
+ * changed setup.sh fails the build instead of splitting wrong.
+ */
+export function installStages(install: string): Record<
+  Exclude<SandboxImageStage, 'mitmproxy'>,
+  string
+> & {
+  fetch: string;
+} {
+  const trustEnd =
+    onlyIndex(install, 't0=$(date +%s)\n') + 't0=$(date +%s)\n'.length;
+  const pythonStart = onlyIndex(install, '# python-build-standalone');
+  const profile = '\n. /etc/profile.d/zz-agent-picks-runtimes.sh\n';
+  const pythonEnd = onlyIndex(install, profile) + profile.length;
+  if (!(trustEnd <= pythonStart && pythonStart < pythonEnd))
+    throw new Error("the sandbox image's install script is out of order");
+  const node = install.slice(trustEnd, pythonStart);
+  const fetch = /^fetch\(\) \{\n(?:  .*\n)+\}\n/m.exec(node)?.[0];
+  if (!fetch || install.indexOf(fetch) !== install.lastIndexOf(fetch))
+    throw new Error(
+      "the sandbox image's install script doesn't define fetch exactly once",
+    );
+  return {
+    trust: install.slice(0, trustEnd),
+    node,
+    python: install.slice(pythonStart, pythonEnd),
+    tools: install.slice(pythonEnd),
+    fetch,
+  };
+}
+
+/**
+ * The context for `architecture`, from the base Dockerfile shipped in the package (`docker/Dockerfile`). Its install is
+ * setup.sh's own install steps as an agent image runs them (`agentImageInstallScript`), with no agent, then the
+ * mitmproxy step, run as `SANDBOX_IMAGE_STAGES`: each stage's script is copied in and run in its own layer, mitmproxy
+ * before the agent tools, whose lock is copied in just before them with the whole install script, so the image holds
+ * the files the single-step build left.
  */
 export function sandboxImageContext(
   baseDockerfile: string,
   architecture: SandboxArchitecture,
 ): SandboxImageContext {
-  const install =
-    forArchitecture(agentImageInstallScript(SETUP_SH), architecture) +
-    mitmproxyStep(architecture);
+  const runtimes = forArchitecture(
+    agentImageInstallScript(SETUP_SH),
+    architecture,
+  );
+  const mitmproxy = mitmproxyStep(architecture);
+  const cut = installStages(runtimes);
+  const later = (body: string, fetch: boolean) =>
+    `${STAGE_PRELUDE}${fetch ? cut.fetch : ''}${body}`;
+  const stages: Record<SandboxImageStage, string> = {
+    trust: cut.trust,
+    node: later(cut.node, false),
+    python: later(cut.python, true),
+    mitmproxy: later(mitmproxy, true),
+    tools: later(cut.tools, true),
+  };
+  const steps = SANDBOX_IMAGE_STEPS.map((step) =>
+    'copy' in step ? `COPY ${step.copy}` : `RUN ["bash", "-lc", "${step.run}"]`,
+  );
   const files = [
     {
       path: 'Dockerfile',
-      content: `${baseDockerfile.trimEnd()}\n\nCOPY root/ /\nRUN ["bash", "-lc", "${SANDBOX_IMAGE_RUN}"]\n`,
+      content: `${baseDockerfile.trimEnd()}\n\n${steps.join('\n')}\n`,
     },
-    { path: `root${SANDBOX_IMAGE_INSTALL_SH}`, content: install },
+    { path: INSTALL, content: runtimes + mitmproxy },
     {
-      path: `root${SANDBOX_ROOT}/agent-tools.tsv`,
+      path: TOOLS_LOCK,
       content: packEntries(lockedStarter('agent-tools').files),
     },
+    ...SANDBOX_IMAGE_STAGES.map((stage) => ({
+      path: `stages/${stage}.sh`,
+      content: stages[stage],
+    })),
   ].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   return { architecture, files, recipe: recipeHash(files) };
 }

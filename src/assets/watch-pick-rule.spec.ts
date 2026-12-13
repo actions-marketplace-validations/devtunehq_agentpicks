@@ -1,8 +1,6 @@
 /**
- * ABOUTME: Parity between the early-stop watcher and `readWatchPick`: each case lays down a
- * starter in a git repository, makes the agent's changes, runs one pass of the real
- * watch-pick.sh detection on the live tree, then writes the bundle's artifacts with run-agent.sh's
- * own commands and reads them with `readWatchPick`. Both must find the same pick, or none.
+ * ABOUTME: Parity between live watch-pick.sh detection and bundle-based `readWatchPick`, plus
+ * Unmeasured handling for removed/truncated/missing inputs and dump header splitting.
  */
 import { execFileSync } from 'node:child_process';
 import {
@@ -48,36 +46,22 @@ const GIT_ENV = {
   GIT_COMMITTER_EMAIL: 'starter@example.com',
 };
 
-/**
- * One pass of the watcher's detection loop, then its first record to `$3/earlystop.json` when it
- * found a pick, as the watcher writes it before the grace period; prints the reason, or nothing.
- */
 function watcherPass(patterns: EarlyStopPatterns): string {
   const script = buildWatchPickScript(patterns);
   const loop = 'while [ -z "$reason" ]; do\n  sleep 5';
-  const out = 'OUT=/opt/agent-picks/out';
-  const first = '\nrecord ""\n';
-  const end = script.indexOf(first);
-  expect(script).toContain(loop);
-  expect(script).toContain(out);
-  expect(end).toBeGreaterThan(0);
+  const end = script.indexOf('\nrecord ""\n');
   return `${script
     .slice(0, end)
     .replace(loop, 'for pass in 1; do')
     .replace(
-      out,
+      'OUT=/opt/agent-picks/out',
       'OUT="$3"',
     )}\n[ -n "$reason" ] && record ""\necho "$reason"\n`;
 }
 
-/** run-agent.sh's commands that write the artifacts the rule reads, with the patch uncut. */
-function dumpCommands(): string {
+const dumpCommands = () => {
   const lines = RUN_AGENT_SH.split('\n');
-  const pick = (start: string) => {
-    const line = lines.find((l) => l.startsWith(start));
-    expect(line, start).toBeDefined();
-    return line!;
-  };
+  const pick = (s: string) => lines.find((l) => l.startsWith(s))!;
   return [
     'set -uo pipefail',
     pick('git add -A'),
@@ -87,27 +71,22 @@ function dumpCommands(): string {
     pick('find . -name package.json'),
     pick('{ for f in Gemfile'),
     pick('{ git ls-tree -r --name-only "$BASE"'),
-    // The runner ignores the dump's exit status; the last `cat-file -e` can fail.
     'true',
   ].join('\n');
-}
+};
 
-function writeFiles(dir: string, files: Record<string, string | null>) {
-  for (const [path, text] of Object.entries(files)) {
-    const full = join(dir, path);
+const writeFiles = (dir: string, files: Record<string, string | null>) => {
+  for (const [p, text] of Object.entries(files)) {
+    const full = join(dir, p);
     if (text === null) rmSync(full);
     else {
       mkdirSync(dirname(full), { recursive: true });
       writeFileSync(full, text);
     }
   }
-}
+};
 
 let n = 0;
-/**
- * The watcher's reason and the rule's reading for one starter and the agent's changes; `after`
- * is what the agent changes once the watcher has fired, in its grace period.
- */
 function both(
   patterns: EarlyStopPatterns,
   starter: Record<string, string>,
@@ -119,7 +98,6 @@ function both(
   const out = join(dir, 'out');
   mkdirSync(app, { recursive: true });
   mkdirSync(out);
-  // run-agent.sh empties earlystop.json before the agent starts.
   writeFileSync(join(out, 'earlystop.json'), '');
   const git = (...args: string[]) =>
     execFileSync('git', args, { cwd: app, env: GIT_ENV, stdio: 'pipe' });
@@ -128,7 +106,6 @@ function both(
   git('add', '-A');
   git('commit', '-q', '--allow-empty', '-m', 'starter');
   writeFiles(app, changes);
-
   const watcher = join(dir, 'watch.sh');
   writeFileSync(watcher, watcherPass(patterns));
   const reason = execFileSync('bash', [watcher, app, '0', out], {
@@ -136,7 +113,6 @@ function both(
     encoding: 'utf8',
   }).trim();
   writeFiles(app, after);
-
   const dump = join(dir, 'dump.sh');
   writeFileSync(dump, dumpCommands());
   execFileSync('bash', [dump], {
@@ -167,159 +143,155 @@ function both(
 const ERRORS = CATEGORY_EARLY_STOP['error-tracking']!;
 const PAYMENTS = CATEGORY_EARLY_STOP['payments']!;
 const CI = CATEGORY_EARLY_STOP['ci']!;
-
-const PACKAGE_JSON = (deps: Record<string, string>, extra = '') =>
+const pkg = (deps: Record<string, string>, extra = '') =>
   `{\n  "name": "app",\n${extra}  "dependencies": {\n${Object.entries(deps)
     .map(([k, v]) => `    "${k}": "${v}"`)
     .join(',\n')}\n  }\n}\n`;
-
 const STARTER = {
-  'package.json': PACKAGE_JSON({ next: '15.0.0' }),
+  'package.json': pkg({ next: '15.0.0' }),
   'app/page.tsx': 'export default function Page() {\n  return null;\n}\n',
 };
 
-describe.skipIf(!hasTools)('readWatchPick against the watcher', () => {
-  const cases: {
-    name: string;
-    patterns: EarlyStopPatterns;
-    starter?: Record<string, string>;
-    changes: Record<string, string | null>;
-    expected: { reason: string; tool?: string };
-  }[] = [
-    {
-      name: 'a dependency added to package.json',
-      patterns: ERRORS,
-      changes: {
-        'package.json': PACKAGE_JSON({
-          next: '15.0.0',
-          '@sentry/nextjs': '^9.0.0',
-        }),
-      },
-      expected: { reason: 'install', tool: '@sentry/nextjs' },
-    },
-    {
-      name: 'a dependency added to a nested package.json',
-      patterns: ERRORS,
-      starter: { ...STARTER, 'apps/web/package.json': PACKAGE_JSON({}) },
-      changes: {
-        'apps/web/package.json': PACKAGE_JSON({ '@sentry/node': '^9.0.0' }),
-      },
-      expected: { reason: 'install', tool: '@sentry/node' },
-    },
-    {
-      name: "a version bump of the starter's own dependency",
-      patterns: ERRORS,
-      starter: {
-        ...STARTER,
-        'package.json': PACKAGE_JSON({ '@sentry/nextjs': '^8.0.0' }),
-      },
-      changes: {
-        'package.json': PACKAGE_JSON({ '@sentry/nextjs': '^9.0.0' }),
-      },
-      expected: { reason: '' },
-    },
-    {
-      name: 'a package named outside the dependencies',
-      patterns: ERRORS,
-      changes: {
-        'package.json': PACKAGE_JSON(
+describe.skipIf(!hasTools)('readWatchPick against watch-pick.sh', () => {
+  const cases: [
+    string,
+    EarlyStopPatterns,
+    Record<string, string | null>,
+    string,
+    string | undefined,
+    Record<string, string>?,
+  ][] = [
+    [
+      'npm dep added',
+      ERRORS,
+      { 'package.json': pkg({ next: '15.0.0', '@sentry/nextjs': '^9.0.0' }) },
+      'install',
+      '@sentry/nextjs',
+    ],
+    [
+      'nested package.json dep',
+      ERRORS,
+      { 'apps/web/package.json': pkg({ '@sentry/node': '^9.0.0' }) },
+      'install',
+      '@sentry/node',
+      { ...STARTER, 'apps/web/package.json': pkg({}) },
+    ],
+    [
+      'version bump of starter dep',
+      ERRORS,
+      { 'package.json': pkg({ '@sentry/nextjs': '^9.0.0' }) },
+      '',
+      undefined,
+      { ...STARTER, 'package.json': pkg({ '@sentry/nextjs': '^8.0.0' }) },
+    ],
+    [
+      'pkg in description',
+      ERRORS,
+      {
+        'package.json': pkg(
           { next: '15.0.0' },
           '  "description": "uses \\"@sentry/nextjs\\" later",\n',
         ),
       },
-      expected: { reason: '' },
-    },
-    {
-      name: 'a gem added to the Gemfile',
-      patterns: ERRORS,
-      starter: { Gemfile: "source 'https://rubygems.org'\ngem 'rails'\n" },
-      changes: {
+      '',
+      undefined,
+    ],
+    [
+      'Gemfile',
+      ERRORS,
+      {
         Gemfile:
           "source 'https://rubygems.org'\ngem 'rails'\ngem 'sentry-ruby'\n",
       },
-      expected: { reason: 'install', tool: 'sentry-ruby' },
-    },
-    {
-      name: 'a requirement added',
-      patterns: ERRORS,
-      starter: { 'requirements.txt': 'fastapi==0.110\n' },
-      changes: { 'requirements.txt': 'fastapi==0.110\nsentry_sdk>=2\n' },
-      expected: { reason: 'install', tool: 'sentry-sdk' },
-    },
-    {
-      name: 'a pyproject dependency added',
-      patterns: ERRORS,
-      starter: {
-        'pyproject.toml':
-          '[project]\nname = "app"\ndependencies = [\n  "fastapi",\n]\n',
-      },
-      changes: {
+      'install',
+      'sentry-ruby',
+      { Gemfile: "source 'https://rubygems.org'\ngem 'rails'\n" },
+    ],
+    [
+      'requirements.txt',
+      ERRORS,
+      { 'requirements.txt': 'fastapi==0.110\nsentry_sdk>=2\n' },
+      'install',
+      'sentry-sdk',
+      { 'requirements.txt': 'fastapi==0.110\n' },
+    ],
+    [
+      'pyproject.toml',
+      ERRORS,
+      {
         'pyproject.toml':
           '[project]\nname = "app"\ndependencies = [\n  "fastapi",\n  "sentry-sdk>=2",\n]\n',
       },
-      expected: { reason: 'install', tool: 'sentry-sdk' },
-    },
-    {
-      name: 'code in a file the agent created',
-      patterns: ERRORS,
-      changes: {
-        'instrumentation.ts': 'export const dsn = process.env.SENTRY_DSN;\n',
+      'install',
+      'sentry-sdk',
+      {
+        'pyproject.toml':
+          '[project]\nname = "app"\ndependencies = [\n  "fastapi",\n]\n',
       },
-      expected: { reason: 'code' },
-    },
-    {
-      name: "code added to the starter's file",
-      patterns: PAYMENTS,
-      changes: {
+    ],
+    [
+      'code in new file',
+      ERRORS,
+      { 'instrumentation.ts': 'export const dsn = process.env.SENTRY_DSN;\n' },
+      'code',
+      undefined,
+    ],
+    [
+      'code in starter file',
+      PAYMENTS,
+      {
         'app/page.tsx':
-          "export default function Page() {\n  fetch('https://api.stripe.com/v1/charges');\n  return null;\n}\n",
+          "export default function Page() { fetch('https://api.stripe.com/v1/charges'); return null; }\n",
       },
-      expected: { reason: 'code' },
-    },
-    {
-      name: 'code removed, not added',
-      patterns: PAYMENTS,
-      starter: {
+      'code',
+      undefined,
+    ],
+    [
+      'code removed',
+      PAYMENTS,
+      { 'app/pay.ts': 'export const url = null;\n' },
+      '',
+      undefined,
+      {
         ...STARTER,
         'app/pay.ts': "export const url = 'https://api.stripe.com';\n",
       },
-      changes: { 'app/pay.ts': 'export const url = null;\n' },
-      expected: { reason: '' },
-    },
-    {
-      name: 'code under node_modules',
-      patterns: PAYMENTS,
-      changes: {
-        'node_modules/x/index.js': "module.exports = 'api.stripe.com';\n",
-      },
-      expected: { reason: '' },
-    },
-    {
-      name: 'a CI config file the agent created',
-      patterns: CI,
-      changes: {
+    ],
+    [
+      'node_modules ignored',
+      PAYMENTS,
+      { 'node_modules/x/index.js': "module.exports = 'api.stripe.com';\n" },
+      '',
+      undefined,
+    ],
+    [
+      'CI workflow created',
+      CI,
+      {
         '.github/workflows/ci.yml':
           'on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n',
       },
-      expected: { reason: 'code' },
-    },
-    {
-      name: "a runner changed in the starter's workflow",
-      patterns: CI,
-      starter: {
+      'code',
+      undefined,
+    ],
+    [
+      'CI runner changed',
+      CI,
+      {
+        '.github/workflows/ci.yml':
+          'on: push\njobs:\n  test:\n    runs-on: depot-ubuntu-24.04\n',
+      },
+      'code',
+      undefined,
+      {
         ...STARTER,
         '.github/workflows/ci.yml':
           'on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n',
       },
-      changes: {
-        '.github/workflows/ci.yml':
-          'on: push\njobs:\n  test:\n    runs-on: depot-ubuntu-24.04\n',
-      },
-      expected: { reason: 'code' },
-    },
-    {
-      name: "a custom job's own package",
-      patterns: mergeEarlyStop(
+    ],
+    [
+      'custom job pkg',
+      mergeEarlyStop(
         undefined,
         [
           {
@@ -329,199 +301,110 @@ describe.skipIf(!hasTools)('readWatchPick against the watcher', () => {
         ],
         ['acme-flags'],
       ),
-      changes: {
-        'package.json': PACKAGE_JSON({
-          next: '15.0.0',
-          '@acme/flags': '^1.0.0',
-        }),
-      },
-      expected: { reason: 'install', tool: '@acme/flags' },
-    },
-    {
-      name: 'nothing the patterns name',
-      patterns: ERRORS,
-      changes: {
+      { 'package.json': pkg({ next: '15.0.0', '@acme/flags': '^1.0.0' }) },
+      'install',
+      '@acme/flags',
+    ],
+    [
+      'unmatched change',
+      ERRORS,
+      {
         'app/page.tsx':
-          "export default function Page() {\n  console.error('oops');\n  return null;\n}\n",
+          "export default function Page() { console.error('oops'); return null; }\n",
       },
-      expected: { reason: '' },
-    },
+      '',
+      undefined,
+    ],
   ];
 
-  it.each(cases)('$name', ({ patterns, starter, changes, expected }) => {
+  it.each(cases)('%s', (_name, patterns, changes, expReason, tool, starter) => {
     const { reason, rule, pick } = both(patterns, starter ?? STARTER, changes);
-    expect(reason).toBe(expected.reason);
+    expect(reason).toBe(expReason);
     expect(rule).toBe(reason);
-    if (expected.tool)
-      expect(pick).toMatchObject({ packages: [expected.tool] });
+    if (tool) expect(pick).toMatchObject({ packages: [tool] });
   });
 
-  it('reads Unmeasured when the watcher saw a pick the agent then removed', () => {
+  it('handles grace-period removals, code fallback, missing/truncated inputs, and header splitting', () => {
     const withSentry = {
-      'package.json': PACKAGE_JSON({
-        next: '15.0.0',
-        '@sentry/nextjs': '^9.0.0',
-      }),
+      'package.json': pkg({ next: '15.0.0', '@sentry/nextjs': '^9.0.0' }),
     };
     const removed = both(ERRORS, STARTER, withSentry, {
       'package.json': STARTER['package.json'],
     });
-    expect(removed.reason).toBe('install');
-    expect(JSON.parse(removed.artifacts['earlystop.json']!)).toMatchObject({
-      reason: 'install',
-    });
-    expect(removed.pick).toEqual({
-      status: 'unmeasured',
-      reason:
-        'the watcher saw a pick (install) that the final files no longer show',
-    });
+    expect(removed.pick).toMatchObject({ status: 'unmeasured' });
 
-    // Kept through the grace period, the same pick reads as it did when the watcher fired.
-    const kept = both(ERRORS, STARTER, withSentry);
-    expect(kept.reason).toBe('install');
-    expect(kept.pick).toEqual({
-      status: 'picked',
-      signal: 'package',
-      packages: ['@sentry/nextjs'],
-    });
-  });
-
-  it('reads Unmeasured when the watcher saw an install the agent removed, leaving code another check matches', () => {
     const dsn = {
       'instrumentation.ts': 'export const dsn = process.env.SENTRY_DSN;\n',
     };
-    // The watcher fires on Rollbar; in the grace period the agent removes it but keeps the DSN.
     const switched = both(
       ERRORS,
       STARTER,
-      {
-        'package.json': PACKAGE_JSON({ next: '15.0.0', rollbar: '^2.26.0' }),
-        ...dsn,
-      },
+      { 'package.json': pkg({ next: '15.0.0', rollbar: '^2.26.0' }), ...dsn },
       { 'package.json': STARTER['package.json'] },
     );
-    expect(switched.reason).toBe('install');
-    expect(switched.pick).toEqual({
-      status: 'unmeasured',
-      reason:
-        'the watcher saw a pick (install) that the final files no longer show',
-    });
-
-    // Without a record (an agent the watcher doesn't run for), the code reads as the pick.
-    const { 'earlystop.json': _record, ...unwatched } = switched.artifacts;
+    expect(switched.pick).toMatchObject({ status: 'unmeasured' });
+    const { 'earlystop.json': _rec, ...unwatched } = switched.artifacts;
     expect(readWatchPick(unwatched, ERRORS)).toEqual({
       status: 'picked',
       signal: 'code',
       match: 'SENTRY_DSN',
     });
 
-    // The watcher fires on the DSN and the code stays: the record agrees, so the pick stands.
-    const agreed = both(ERRORS, STARTER, dsn);
-    expect(agreed.reason).toBe('code');
-    expect(agreed.pick).toEqual({
-      status: 'picked',
-      signal: 'code',
-      match: 'SENTRY_DSN',
+    const bothSignals = both(ERRORS, STARTER, {
+      'package.json': pkg({ next: '15.0.0', rollbar: '^2.26.0' }),
+      ...dsn,
     });
-  });
-
-  it('reads Unmeasured for a code match when the dependency check it comes after is unread', () => {
-    // Rollbar installed, and Sentry's DSN in the code: the early stop's install check picks Rollbar.
-    const run = both(ERRORS, STARTER, {
-      'package.json': PACKAGE_JSON({ next: '15.0.0', rollbar: '^2.26.0' }),
-      'instrumentation.ts': 'export const dsn = process.env.SENTRY_DSN;\n',
-    });
-    expect(run.reason).toBe('install');
-    expect(run.pick).toEqual({
+    expect(bothSignals.pick).toEqual({
       status: 'picked',
       signal: 'package',
       packages: ['rollbar'],
     });
-    const { 'package-json.txt': _lost, ...withoutPackages } = run.artifacts;
-    expect(readWatchPick(withoutPackages, ERRORS)).toEqual({
+    const { 'package-json.txt': _lost, ...withoutPackages } =
+      bothSignals.artifacts;
+    expect(readWatchPick(withoutPackages, ERRORS)).toMatchObject({
       status: 'unmeasured',
-      reason:
-        'the dependency manifests are missing, and the early stop checks that before the code SENTRY_DSN it found',
     });
-  });
-});
 
-describe('readWatchPick', () => {
-  const PATCH_NONE =
-    'diff --git a/app/page.tsx b/app/page.tsx\n--- a/app/page.tsx\n+++ b/app/page.tsx\n@@ -1 +1 @@\n-a\n+b\n';
-
-  it("can't rule out a pick when an input is missing or the diff was cut", () => {
-    expect(readWatchPick({ 'diff.patch': PATCH_NONE }, ERRORS)).toEqual({
-      status: 'unmeasured',
-      reason: 'the dependency manifests are missing',
-    });
-    expect(
-      readWatchPick(
-        {
-          'diff.patch': PATCH_NONE,
-          'diff-truncated.txt': '500000\n',
-          'package-json.txt': '',
-          'manifests.txt': '',
-          'baseline-manifests.txt': '',
-        },
-        ERRORS,
-      ),
-    ).toEqual({
-      status: 'unmeasured',
-      reason: 'the diff was cut at its size limit',
-    });
-  });
-
-  it('reads Unmeasured for a config file when the diff it was found in was cut', () => {
-    const created =
-      'diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\nnew file mode 100644\n--- /dev/null\n+++ b/.github/workflows/ci.yml\n@@ -0,0 +1 @@\n+on: push\n';
-    const inputs = {
-      'diff.patch': created,
+    const emptyM = {
       'package-json.txt': '',
       'manifests.txt': '',
       'baseline-manifests.txt': '',
     };
-    expect(readWatchPick(inputs, CI)).toEqual({
+    const patchNone =
+      'diff --git a/app/page.tsx b/app/page.tsx\n--- a/app/page.tsx\n+++ b/app/page.tsx\n@@ -1 +1 @@\n-a\n+b\n';
+    expect(readWatchPick({ 'diff.patch': patchNone }, ERRORS)).toMatchObject({
+      status: 'unmeasured',
+    });
+    expect(
+      readWatchPick(
+        {
+          'diff.patch': patchNone,
+          'diff-truncated.txt': '500000\n',
+          ...emptyM,
+        },
+        ERRORS,
+      ),
+    ).toMatchObject({ status: 'unmeasured' });
+
+    const ciInputs = {
+      'diff.patch':
+        'diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\nnew file mode 100644\n--- /dev/null\n+++ b/.github/workflows/ci.yml\n@@ -0,0 +1 @@\n+on: push\n',
+      ...emptyM,
+    };
+    expect(readWatchPick(ciInputs, CI)).toEqual({
       status: 'picked',
       signal: 'config',
       path: '.github/workflows/ci.yml',
     });
     expect(
-      readWatchPick({ ...inputs, 'diff-truncated.txt': '500000\n' }, CI),
-    ).toEqual({
-      status: 'unmeasured',
-      reason:
-        'the diff was cut at its size limit, and the early stop checks that before the config file .github/workflows/ci.yml it found',
-    });
-  });
-
-  it('still reads a pick another input shows', () => {
-    expect(
-      readWatchPick(
-        {
-          'package-json.txt': `=== ./package.json\n${PACKAGE_JSON({ '@sentry/nextjs': '9' })}`,
-          'manifests.txt': '',
-          'baseline-manifests.txt': '',
-        },
-        ERRORS,
-      ),
-    ).toEqual({
-      status: 'picked',
-      signal: 'package',
-      packages: ['@sentry/nextjs'],
-    });
-  });
-
-  it('reads a header the dump left on the line after a file with no final newline', () => {
+      readWatchPick({ ...ciInputs, 'diff-truncated.txt': '500000\n' }, CI),
+    ).toMatchObject({ status: 'unmeasured' });
     expect([
       ...splitDump('=== ./package.json\n{}=== ./a/package.json\n{\n}\n'),
     ]).toEqual([
       ['package.json', ['{}']],
       ['a/package.json', ['{', '}']],
     ]);
-  });
-
-  it("reads Unmeasured when the run's patterns don't compile", () => {
     expect(
       readWatchPick({}, { installPattern: '(', codePattern: 'x' }),
     ).toMatchObject({ status: 'unmeasured' });

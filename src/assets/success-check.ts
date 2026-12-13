@@ -54,8 +54,9 @@ export const AGENT_CREDENTIAL_PATHS = [
  * the check is left running. An after phase's result carries its start's nonce, given only on this command line.
  * The nonce stops a `result.json`, `runner.json` or gate written before the check started, by the agent or a
  * process it left running. It does not stop the agent, root in the sandbox, from replacing the check's runtime (its
- * python3, mitmdump or bash), which sees the nonce. A self-run's after phase runs in a fresh verifier sandbox instead
- * (`runVerifiedCheck`), with no nonce; a hosted run's still runs in the agent's sandbox, which #7648 tracks. The steps run under `env -i` with only the runtime, CA and proxy settings: no variable
+ * python3, mitmdump or bash), which sees the nonce, so an after phase runs in a fresh verifier sandbox instead, with
+ * no nonce: a self-run's in `runVerifiedCheck`, a hosted run's as its own durable steps. Only a hosted after phase
+ * started before verifiers still runs in the agent's sandbox. The steps run under `env -i` with only the runtime, CA and proxy settings: no variable
  * of the agent's reaches them, but in the after phase each test key AGENT_PICKS_CHECK_KEYS names, whose value is the
  * placeholder the agent saw. Before the after-check, the agent's session is stopped and its credential files are
  * deleted. AGENT_PICKS_CHECK_ROOT, AGENT_PICKS_APP and AGENT_PICKS_CHECK_PYTHON override the paths, and

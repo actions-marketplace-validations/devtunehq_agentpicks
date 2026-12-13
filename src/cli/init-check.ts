@@ -1,11 +1,12 @@
 /**
  * ABOUTME: `agentpicks init`'s success check questions: the check command (`--check`) and the files it uses
  * (`--check-files`), each read as the setup file's `check` takes it, the refusals of either flag without what it
- * goes with, and the warning `init` and `validate` give for listed files agents often edit.
+ * goes with, and the warning `init` and `validate` give for listed files agents often edit, after which `init`
+ * asks again for files typed on a terminal.
  */
 import { checkCommandSchema, checkFilesSchema } from '../setup/rules';
 import { UsageError } from './errors';
-import type { Question, Wizard } from './init-wizard';
+import { ask, proseOut, type Question, type Wizard } from './init-wizard';
 
 /** The check command question: a command the setup file's `check.command` takes (`checkCommandSchema`), or none. */
 export function checkQuestion(wizard: Wizard): Question<string | null> {
@@ -62,19 +63,54 @@ const AGENT_EDITED_FILES = [
   'Gemfile.lock',
 ];
 
+/** The files in `files` that agents often edit, matched by file name in any folder. */
+const agentEditedFiles = (files: readonly string[] | null | undefined) =>
+  (files ?? []).filter((path) =>
+    AGENT_EDITED_FILES.includes(path.slice(path.lastIndexOf('/') + 1)),
+  );
+
 /**
- * The warning for check files that agents often edit, matched by file name in any folder; null when `files` lists
- * none. Listing a file only hashes it, so leaving one out never stops the check reading it.
+ * The warning for check files that agents often edit; null when `files` lists none. Listing a file only hashes it,
+ * so leaving one out never stops the check reading it.
  */
 export function agentEditedFilesWarning(
   files: readonly string[] | undefined,
 ): string | null {
-  const edited = (files ?? []).filter((path) =>
-    AGENT_EDITED_FILES.includes(path.slice(path.lastIndexOf('/') + 1)),
-  );
+  const edited = agentEditedFiles(files);
   if (!edited.length) return null;
   const them = edited.length === 1 ? 'it' : 'them';
   return `check.files lists ${edited.join(', ')}, which agents often edit, and an edited check file makes the check read Unmeasured. Remove ${them}: your check can still read ${them}.`;
+}
+
+/**
+ * Asks the check files question, and warns when the files include one agents often edit. Where the question was
+ * asked on a terminal, the warning asks for the files again, with the warned files left out of the default, until
+ * the answer warns of none or is keep, which keeps the files the warning named. Off a terminal, under --yes or with
+ * --check-files given, it warns and keeps them, as `validate` does.
+ */
+export async function askCheckFiles(wizard: Wizard): Promise<string[] | null> {
+  const asked = wizard.interactive && !wizard.yes;
+  if (wizard.flags['check-files'] === undefined && !asked) return null;
+  const question = checkFilesQuestion(wizard);
+  let files = await ask(wizard, question);
+  const warn = proseOut(wizard.err, wizard.invocation, wizard.columns);
+  for (;;) {
+    const warning = agentEditedFilesWarning(files ?? undefined);
+    if (!warning) return files;
+    warn(warning);
+    if (question.given !== undefined || !asked) return files;
+    const edited = agentEditedFiles(files);
+    const kept = files!.filter((path) => !edited.includes(path));
+    const answer = await ask<string[] | null | 'keep'>(wizard, {
+      label: question.label,
+      intro: `Enter the files without ${edited.join(', ')}, or enter keep to keep ${edited.length === 1 ? 'it' : 'them'} anyway.`,
+      fallback: kept.length ? kept.join(', ') : 'none',
+      read: (typed, flag) =>
+        typed === 'keep' ? { value: 'keep' } : question.read(typed, flag),
+    });
+    if (answer === 'keep') return files;
+    files = answer;
+  }
 }
 
 /** The refusal of --check-files for a setup with no check command. */

@@ -1,8 +1,10 @@
 /**
  * ABOUTME: Whether an agent's shell command exited nonzero harmlessly, read from the command's text: a read-only probe
- * (`cat`, `ls`, `grep` and the like) that sends its errors to /dev/null and exits 1, or a teardown (`kill`, `pkill`)
- * that exits 137, 143 or 144. It judges only the last command, whose exit the shell returns, and reads any command it
- * can't split with certainty as a real failure.
+ * (`cat`, `ls`, `grep` and the like) that sends its errors to /dev/null and exits 1, a teardown (`kill`, `pkill`) that
+ * exits 137, 143 or 144 as the last command, whose exit the shell returns, or a script that exits 143 or 144 after
+ * killing its own shell with a `pkill -f` whose plain pattern (no regex operator but `.` and escaped punctuation) the
+ * script itself matches, or a `kill $$`, which the shell ran on its own and outside any `if`, loop or subshell. It
+ * reads any command it can't split with certainty as a real failure.
  */
 
 /** Programs that only read, so a miss with their errors silenced is the agent looking, not something breaking. */
@@ -44,6 +46,16 @@ const KEYWORDS = new Set([
 ]);
 /** Programs that change which exit the shell returns, so the last command's exit may not be the shell's. */
 const EXIT_CHANGERS = new Set(['set', 'exit', 'return', 'trap', 'exec']);
+/** Exits a shell its own `pkill -f` or `kill $$` ended with: SIGTERM (143), and 144, which real runs recorded. */
+const SELF_KILL_EXITS = new Set([143, 144]);
+/** Words that open and close an `if`, a loop or a `case`, so a command between them may not run. */
+const OPENERS = new Set(['if', 'while', 'until', 'for', 'select', 'case']);
+const CLOSERS = new Set(['fi', 'done', 'esac']);
+/**
+ * A pattern made of characters that stand for themselves, `.`, and punctuation escaped with a backslash, which the
+ * POSIX extended regex `pkill -f` compiles and a JavaScript regex read alike.
+ */
+const PLAIN_PATTERN = /^(?:[^\\[\](){}*+?|^$]|\\[^0-9A-Za-z<>`'])+$/;
 
 type Separator = ';' | '&' | '&&' | '||' | '|';
 /** A word as written (`raw`, for redirects) and with its quotes removed (`value`, for programs and arguments). */
@@ -60,12 +72,17 @@ interface Command {
 /** Whether a command's nonzero exit is a probe's miss or a teardown's signal rather than a failure. */
 export function benignExit(command: string, exitCode: number): boolean {
   if (exitCode !== 1 && !TEARDOWN_EXITS.has(exitCode)) return false;
-  const commands = splitCommands(command);
-  if (!commands || commands.length === 0) return false;
+  const split = splitCommands(command);
+  if (!split || split.commands.length === 0) return false;
+  const { commands, nested } = split;
   if (
     commands.some(({ words }) => EXIT_CHANGERS.has(program(words)?.value ?? ''))
   )
     return false;
+  if (SELF_KILL_EXITS.has(exitCode) && killedItsShell(commands, command))
+    return true;
+  // The probe and last-command rules read only scripts without a subshell or command substitution.
+  if (nested) return false;
   const last = commands.at(-1)!;
   const before = commands.at(-2);
   // The shell returns the last command's exit only when nothing ties it to the one before, and it wasn't backgrounded.
@@ -87,6 +104,53 @@ export function benignExit(command: string, exitCode: number): boolean {
       )
     );
   return TEARDOWNS.has(name.value);
+}
+
+/**
+ * Whether the script killed its own shell: a `pkill -f` whose pattern matches the script, or a `kill $$`, as a command
+ * the shell runs whatever came before it: outside any `if`, loop or subshell, not after `&&`, `||` or `|`, and neither
+ * joined to the next command by one nor backgrounded. An agent's shell holds the script on its command line (Codex
+ * runs `bash -lc <script>`), so a pattern that matches the script matches the shell, and SIGTERM ends it there:
+ * nothing after it ran to give the exit.
+ */
+function killedItsShell(commands: Command[], script: string): boolean {
+  let depth = 0;
+  return commands.some(({ words, after }, i) => {
+    const before = commands[i - 1];
+    const alone =
+      depth === 0 &&
+      (after === ';' || after === null) &&
+      (!before || before.after === ';' || before.after === '&');
+    for (const { value } of words) {
+      if (OPENERS.has(value)) depth++;
+      else if (CLOSERS.has(value)) depth--;
+      else if (!KEYWORDS.has(value)) break;
+    }
+    return alone && killsShell(words, script);
+  });
+}
+
+/**
+ * Whether a command's words, read from the first and so with no assignment or keyword before the program, are
+ * `pkill -f <pattern>` with a plain pattern the script matches, or `kill $$` with `$$` unquoted or in double quotes,
+ * where the shell expands it. A pattern starting with an unquoted `~` is the shell's expansion, not the text written.
+ */
+function killsShell(words: Word[], script: string): boolean {
+  const [name, ...args] = words;
+  if (name?.raw === 'kill')
+    return args.length === 1 && ['$$', '"$$"'].includes(args[0]!.raw);
+  if (name?.raw !== 'pkill') return false;
+  const options = args.filter(({ value }) => value.startsWith('-'));
+  const patterns = args.filter(({ value }) => !value.startsWith('-'));
+  const pattern = patterns[0]?.value ?? '';
+  return (
+    options.length > 0 &&
+    options.every(({ value }) => value === '-f' || value === '--full') &&
+    patterns.length === 1 &&
+    !patterns[0]!.raw.startsWith('~') &&
+    PLAIN_PATTERN.test(pattern) &&
+    new RegExp(pattern).test(script)
+  );
 }
 
 /** The command's program: its first word after variable assignments and keywords; null for none. */
@@ -129,17 +193,43 @@ function stderrSilenced(words: Word[]): boolean {
   );
 }
 
+/** A script's commands, and whether it holds a subshell or command substitution (`nested`), read as one word. */
+interface Split {
+  commands: Command[];
+  nested: boolean;
+}
+
 /**
  * A shell command as its simple commands, each with the separator after it, skipping quoted text, comments and heredoc
- * bodies. Null when it can't be split with certainty: an unclosed quote or heredoc, a subshell, a group, a `case`, or a
- * command substitution, any of which can hide a separator.
+ * bodies, with each subshell `( … )` and command substitution `$( … )` read as one word. Null when it can't be split
+ * with certainty: an unclosed quote, heredoc or parenthesis, a group, a `case`, arithmetic, or a backquoted
+ * substitution, any of which can hide a separator.
  */
-function splitCommands(text: string): Command[] | null {
+function splitCommands(text: string): Split | null {
+  const split = scan(text, 0, false);
+  return split && { commands: split.commands, nested: split.nested };
+}
+
+/** The index of the `)` that closes the substitution `$(` opens at `at`; null when it can't be read. */
+function substitutionEnd(text: string, at: number): number | null {
+  return text[at + 2] === '(' ? null : (scan(text, at + 2, true)?.end ?? null);
+}
+
+/**
+ * `splitCommands` from `start`. `inner` reads the body of a subshell or substitution, which ends at its unquoted `)`:
+ * `end` is that `)`'s index, or the text's length at the top.
+ */
+function scan(
+  text: string,
+  start: number,
+  inner: boolean,
+): (Split & { end: number }) | null {
   const commands: Command[] = [];
   let words: Word[] = [];
   let raw = '';
   let value = '';
   let inWord = false;
+  let nested = false;
   const heredocs: { delimiter: string; strip: boolean }[] = [];
   const endWord = () => {
     if (inWord) words.push({ raw, value });
@@ -154,7 +244,8 @@ function splitCommands(text: string): Command[] | null {
     words = [];
     return true;
   };
-  let i = 0;
+  let i = start;
+  let closed = false;
   while (i < text.length) {
     const c = text[i]!;
     const next = text[i + 1];
@@ -175,27 +266,55 @@ function splitCommands(text: string): Command[] | null {
       i = close + 1;
     } else if (c === '"') {
       let j = i + 1;
-      let inner = '';
+      let quoted = '';
       while (j < text.length && text[j] !== '"') {
-        if (text[j] === '`' || (text[j] === '$' && text[j + 1] === '('))
-          return null;
-        if (text[j] === '\\' && j + 1 < text.length) {
-          inner += text[j + 1];
+        if (text[j] === '`') return null;
+        if (text[j] === '$' && text[j + 1] === '(') {
+          const end = substitutionEnd(text, j);
+          if (end === null) return null;
+          quoted += text.slice(j, end + 1);
+          nested = true;
+          j = end + 1;
+        } else if (text[j] === '\\' && j + 1 < text.length) {
+          // In double quotes a backslash escapes only `$`, a backquote, `"`, `\` and a newline, which it joins away.
+          const escaped = text[j + 1]!;
+          if (escaped !== '\n')
+            quoted += '$`"\\'.includes(escaped) ? escaped : `\\${escaped}`;
           j += 2;
-        } else inner += text[j++];
+        } else quoted += text[j++];
       }
       if (j >= text.length) return null;
       raw += text.slice(i, j + 1);
-      value += inner;
+      value += quoted;
       inWord = true;
       i = j + 1;
-    } else if (
-      c === '`' ||
-      c === '(' ||
-      c === ')' ||
-      (c === '$' && next === '(')
-    ) {
+    } else if (c === '`') {
       return null;
+    } else if (c === '$' && next === '(') {
+      // A heredoc's body would start inside the substitution's lines, which its own scan doesn't skip.
+      if (heredocs.length > 0) return null;
+      const end = substitutionEnd(text, i);
+      if (end === null) return null;
+      raw += text.slice(i, end + 1);
+      value += text.slice(i, end + 1);
+      inWord = true;
+      nested = true;
+      i = end + 1;
+    } else if (c === '(') {
+      // Only a subshell starts a command with `(`: `((` is arithmetic and `f()` a function.
+      if (inWord || words.length > 0 || next === '(' || heredocs.length > 0)
+        return null;
+      const body = scan(text, i + 1, true);
+      if (!body) return null;
+      raw = text.slice(i, body.end + 1);
+      value = raw;
+      inWord = true;
+      nested = true;
+      i = body.end + 1;
+    } else if (c === ')') {
+      if (!inner) return null;
+      closed = true;
+      break;
     } else if (c === '#' && !inWord) {
       while (i < text.length && text[i] !== '\n') i++;
     } else if (c === '\n') {
@@ -261,13 +380,16 @@ function splitCommands(text: string): Command[] | null {
       i++;
     }
   }
-  if (heredocs.length > 0) return null;
+  if (heredocs.length > 0 || inner !== closed) return null;
   endWord();
   if (words.length > 0) commands.push({ words, after: null });
   else if (commands.at(-1) && !['&', ';'].includes(commands.at(-1)!.after!))
     return null;
+  // A `case` pattern's `)` reads as a closing parenthesis, so the commands around it can't be trusted.
+  if (commands.some(({ words }) => program(words)?.value === 'case'))
+    return null;
   // A trailing `;` or newline leaves the last command's exit the shell's; a trailing `&` doesn't, which `after` keeps.
   const last = commands.at(-1);
   if (last?.after === ';') last.after = null;
-  return commands;
+  return { commands, nested, end: i };
 }
