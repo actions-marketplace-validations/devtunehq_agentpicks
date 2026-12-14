@@ -60,6 +60,7 @@ const runInputs = Object.keys(action.inputs).filter(
     n !== 'job' &&
     n !== 'job-source' &&
     n !== 'install-agent' &&
+    n !== 'agent-version' &&
     !DEVTUNE_INPUTS.has(n),
 );
 const envName = (input: string) =>
@@ -127,6 +128,8 @@ const SECRETS = {
   DEVTUNE_API_KEY: 'dtk_live_job',
   ANTHROPIC_API_KEY: 'sk-ant-job',
   CLAUDE_CODE_OAUTH_TOKEN: 'oauth-job',
+  // The step's github.token, which only agentpicks' GitHub lookups read.
+  GITHUB_TOKEN: 'ghs_job_token',
 };
 
 function runSummary({
@@ -271,7 +274,7 @@ async function cliInstall(...argv: string[]): Promise<string> {
 function installNpx(install: string, refusal?: string): string {
   const file = join(tempDir(), 'install.json');
   writeFileSync(file, refusal ?? install);
-  return `if [ "$3" = agent-install ]; then\n  ${refusal ? `cat '${file}' >&2; exit 1` : `cat '${file}'; exit 0`}\nfi\nprintf 'PATH=%s\\n' "$PATH"\n${NPX}`;
+  return `if [ "$3" = agent-install ]; then\n  printf 'agent-install-args=%s\\n' "$*" >&2\n  ${refusal ? `cat '${file}' >&2; exit 1` : `cat '${file}'; exit 0`}\nfi\nprintf 'PATH=%s\\n' "$PATH"\n${NPX}`;
 }
 
 const printsArgsAndSecrets = (name: string, then = '') =>
@@ -289,6 +292,8 @@ describe('action.yml wiring, summary step, and run script', () => {
   it('binds every input via env without inline interpolation or xtrace, and matches CLI flags', () => {
     expect(action.runs.using).toBe('composite');
     expect(action.runs.steps.map((s) => s.id)).toEqual(['run', 'summary']);
+    // agent-install and run read the job's token for GitHub's release lookups; the summary step makes none.
+    expect(step.env?.GITHUB_TOKEN).toBe('${{ github.token }}');
     for (const name of Object.keys(action.inputs))
       expect(step.env?.[envName(name)]).toBe(`\${{ inputs.${name} }}`);
     for (const s of action.runs.steps) {
@@ -491,6 +496,7 @@ describe("the action's install-agent input", () => {
       );
       expect(run.stdout).toContain('npm-sees-DEVTUNE_API_KEY=unset');
       expect(run.stdout).toContain('npm-sees-ANTHROPIC_API_KEY=unset');
+      expect(run.stdout).toContain('npm-sees-GITHUB_TOKEN=unset');
       expect(run.githubPath).toBe(`${bin}\n`);
     },
   );
@@ -531,6 +537,7 @@ describe("the action's install-agent input", () => {
       const bin = join(run.runnerTemp, 'agentpicks-agent', 'bin');
       expect(spawnSync(join(bin, command)).stdout.toString()).toBe('agent\n');
       expect(run.stdout).toContain('curl-sees-ANTHROPIC_API_KEY=unset');
+      expect(run.stdout).toContain('curl-sees-GITHUB_TOKEN=unset');
       expect(existsSync(join(bin, '..', 'download'))).toBe(false);
     }
 
@@ -591,6 +598,57 @@ describe("the action's install-agent input", () => {
     });
     expect(badHash.status).toBe(1);
     expect(badHash.stderr).toContain(ANTIGRAVITY_LOCK.url);
+
+    // agent-version, latest unless set, reaches agent-install; a download that isn't the size it printed is refused.
+    const npmPath = (install: string) =>
+      runnerPath({
+        npx: installNpx(install),
+        npm: printsArgsAndSecrets('npm'),
+      });
+    const claude = await cliInstall('claude-code');
+    expect(
+      runScript({
+        inputs: { agent: 'claude-code', 'install-agent': 'true' },
+        path: npmPath(claude),
+      }).stderr,
+    ).toMatch(
+      /agent-install-args=--yes @devtune\/agentpicks@\S+ agent-install claude-code --version latest\n/,
+    );
+    expect(
+      runScript({
+        inputs: {
+          agent: 'claude-code',
+          'install-agent': 'true',
+          'agent-version': '2.1.300',
+        },
+        path: npmPath(claude),
+      }).stderr,
+    ).toMatch(/agent-install claude-code --version 2\.1\.300\n/);
+    expect(
+      runScript({
+        inputs: { job: 'error-tracking', 'install-agent': 'true' },
+        contents: { 'agentpicks/error-tracking.yaml': twoText },
+        path: npmPath('[]'),
+      }).stderr,
+    ).toMatch(/agent-install --job \S+error-tracking\.yaml --version latest\n/);
+    const wrongSize = runScript({
+      inputs: { agent: 'antigravity', 'install-agent': 'true' },
+      path: runnerPath({
+        npx: installNpx(
+          JSON.stringify({
+            ...JSON.parse(await cliInstall('antigravity')),
+            version: '9.3.0',
+            size: 7,
+          }),
+        ),
+        curl: `while [ $# -gt 0 ]; do [ "$1" = -o ] && echo tampered > "$2"; shift; done`,
+      }),
+    });
+    expect(wrongSize.status).toBe(1);
+    expect(wrongSize.stderr).toContain('The antigravity 9.3.0 download from');
+    expect(wrongSize.stderr).toContain(
+      "isn't the 7 bytes agentpicks agent-install printed, so it wasn't installed.",
+    );
 
     for (const inputs of [
       { 'install-agent': 'true' },

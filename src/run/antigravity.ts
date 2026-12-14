@@ -7,19 +7,32 @@
 import { script } from '../assets/script';
 import { ANTIGRAVITY_LOCK } from './antigravity-lock';
 
-/** Downloads the pinned tarball, refuses it unless its size and SHA-256 match the pin, and links its binary as `agy`. */
-export const INSTALL_ANTIGRAVITY_SH = `#!/usr/bin/env bash
+/**
+ * Downloads the tarball a pin set names, refuses it unless its size and SHA-256 match the pin, and links its binary as
+ * `agy`.
+ */
+export function installAntigravityScript(build: {
+  url: string;
+  size: number;
+  sha256: string;
+}) {
+  return `#!/usr/bin/env bash
 set -euo pipefail
 S=/opt/agent-picks
 mkdir -p $S/antigravity
-curl -fsSL --proto '=https' -o $S/antigravity/agy.tar.gz '${ANTIGRAVITY_LOCK.url}'
-test "$(wc -c < $S/antigravity/agy.tar.gz | tr -d ' ')" = ${ANTIGRAVITY_LOCK.size}
-echo '${ANTIGRAVITY_LOCK.sha256}  '$S/antigravity/agy.tar.gz | sha256sum -c - >/dev/null
+curl -fsSL --proto '=https' -o $S/antigravity/agy.tar.gz '${build.url}'
+test "$(wc -c < $S/antigravity/agy.tar.gz | tr -d ' ')" = ${build.size}
+echo '${build.sha256}  '$S/antigravity/agy.tar.gz | sha256sum -c - >/dev/null
 tar -xzf $S/antigravity/agy.tar.gz -C $S/antigravity antigravity
 rm $S/antigravity/agy.tar.gz
 chmod 0755 $S/antigravity/antigravity
 ln -sf $S/antigravity/antigravity $S/node/bin/agy
 `;
+}
+
+/** install-antigravity.sh for this code's Antigravity CLI. */
+export const INSTALL_ANTIGRAVITY_SH =
+  installAntigravityScript(ANTIGRAVITY_LOCK);
 
 /**
  * run-agent.sh owns the session, timeout and artifact collection around this command. Approvals are off

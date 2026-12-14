@@ -517,7 +517,7 @@ it('redacts secrets, neutralises GitHub Actions commands, handles image build/di
     expect(await main([...RUN, '--agent', 'claude-code'], f.ctx)).toBe(1);
     expect(f.create).not.toHaveBeenCalled();
     if (url !== 'not-a-url')
-      expect(detectRepository(tmp.dir(), f.io).agents).toEqual([]);
+      expect((await detectRepository(tmp.dir(), f.io)).agents).toEqual([]);
   }
   const probeCalls: string[] = [];
   const okEp = context({

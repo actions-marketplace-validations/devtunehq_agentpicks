@@ -16,7 +16,7 @@ import {
 } from '../sandbox/docker';
 import type { Sandbox, SandboxProvider } from '../sandbox/provider';
 import { flagshipWarning } from '../usage/flagship';
-import { planAgent, type AgentPlan } from './agent-plan';
+import { planAgents, type AgentPlan } from './agent-plan';
 import {
   assertRepositoryRuns,
   assertStackRuns,
@@ -36,7 +36,6 @@ import {
   stopRenewing,
   type DevtuneTarget,
 } from './devtune-login';
-import { chooseAgent } from './discover';
 import {
   assertDockerCapacity,
   defaultCapacityFallback,
@@ -173,7 +172,7 @@ async function runParsed(
       );
     flags.upload = false;
     // A kept bundle of a template uploads under no setup, so a category run never suggests upload.
-    const { plan, chose } = quickTryPlan(command.args, ctx.cwd, ctx.io);
+    const { plan, chose } = await quickTryPlan(command.args, ctx.cwd, ctx.io);
     return runPlan(plan, ctx, {
       verbose,
       chose,
@@ -241,9 +240,7 @@ export async function runPlan(
     );
   // A sign-in no longer valid is refused before anything starts; agent_picks.run is checked at upload.
   if (target) await assertSignedIn(target, ctx);
-  const agentPlans = plan.agents.map((choice) =>
-    planAgent(chooseAgent(ctx.io, choice)),
-  );
+  const agentPlans = await planAgents(plan.agents, ctx.io);
   const agents = agentPlans.map((agentPlan) => ({
     agentPlan,
     credentials: resolveCredentials(agentPlan, ctx.io),
@@ -278,7 +275,7 @@ export async function runPlan(
         ? 'provider default'
         : `${agent.model} (from ${agent.modelSource})`;
     ctx.out(
-      `Agent: ${agent.name} ${agent.version} at ${agent.path}${agent.sandboxVersion === agent.version ? '' : `; the sandbox runs the pinned ${agent.sandboxVersion}`}, model ${model}`,
+      `Agent: ${agent.name} ${agent.version} at ${agent.path}, model ${model}`,
     );
     const warning = flagshipWarning(agent, plan.tests.length * runs, {
       several: agentPlans.length > 1,

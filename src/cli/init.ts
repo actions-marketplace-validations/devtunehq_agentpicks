@@ -99,7 +99,7 @@ export async function initCommand(
   const flags = parseInitArgs(argv, ctx.io.env);
   const invocation = agentpicksInvocation(ctx.io.env);
   const { yes, force } = flags;
-  const detected = detectRepository(ctx.cwd, ctx.io);
+  const detected = await detectRepository(ctx.cwd, ctx.io);
   const wizard: Wizard = {
     yes,
     interactive: Boolean(ctx.interactive),

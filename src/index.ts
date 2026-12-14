@@ -158,6 +158,13 @@ export {
   agentVersionSetupScript,
   type VersionedAgent,
 } from './run/agent-version';
+export {
+  agentPinsHash,
+  agentPinsSchema,
+  agentPinVersions,
+  CODE_AGENT_PINS,
+  type AgentPins,
+} from './run/agent-pins';
 export { redactModelProxyTokens } from './run/model-proxy-token';
 export { escapedForms, writtenSecrets } from './run/written-secrets';
 export {

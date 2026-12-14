@@ -70,9 +70,9 @@ const again = (lines: string[]) => {
 };
 
 describe('repository detection', () => {
-  it('detects git/Next.js/remote tool, pnpm monorepo, FastAPI manifests, and empty dirs', () => {
+  it('detects git/Next.js/remote tool, pnpm monorepo, FastAPI manifests, and empty dirs', async () => {
     nextApp();
-    expect(detectRepository(activeDir(), MACHINE())).toEqual({
+    expect(await detectRepository(activeDir(), MACHINE())).toEqual({
       root: activeDir(),
       git: true,
       remoteUrl: 'github.com:getsentry/sentry-docs.git',
@@ -96,7 +96,7 @@ describe('repository detection', () => {
       'pnpm-lock.yaml',
       "lockfileVersion: '9.0'\nimporters:\n  .: {}\n  apps/web:\n    dependencies:\n      next: { specifier: 16.0.0, version: 16.0.0 }\n  apps/api:\n    dependencies:\n      express: { specifier: ^5.1.0, version: ^5.1.0 }\n",
     );
-    expect(detectRepository(activeDir(), fakeHost())).toMatchObject({
+    expect(await detectRepository(activeDir(), fakeHost())).toMatchObject({
       git: false,
       stacks: ['nextjs', 'express'],
       stackSources: ['pnpm-lock.yaml'],
@@ -113,24 +113,26 @@ describe('repository detection', () => {
     rmSync(join(activeDir(), 'pnpm-lock.yaml'));
     write('requirements.txt', 'fastapi-users==13.0\n# fastapi is great\n');
     write('pyproject.toml', 'description = "An app built on fastapi"\n');
-    expect(detectRepository(activeDir(), fakeHost()).stacks).toEqual([]);
+    expect((await detectRepository(activeDir(), fakeHost())).stacks).toEqual(
+      [],
+    );
     write(
       'requirements.txt',
       'fastapi-users==13.0\nfastapi[standard]>=0.115\n',
     );
-    expect(detectRepository(activeDir(), fakeHost()).stacks).toEqual([
+    expect((await detectRepository(activeDir(), fakeHost())).stacks).toEqual([
       'fastapi',
     ]);
     write('requirements.txt', '');
     write('pyproject.toml', 'dependencies = [\n  "fastapi >=0.115",\n]\n');
-    expect(detectRepository(activeDir(), fakeHost()).stacks).toEqual([
+    expect((await detectRepository(activeDir(), fakeHost())).stacks).toEqual([
       'fastapi',
     ]);
 
     rmSync(join(activeDir(), 'requirements.txt'));
     rmSync(join(activeDir(), 'pyproject.toml'));
     write('README.md', '# notes\n');
-    expect(detectRepository(activeDir(), fakeHost())).toMatchObject({
+    expect(await detectRepository(activeDir(), fakeHost())).toMatchObject({
       git: false,
       remoteUrl: null,
       stacks: [],

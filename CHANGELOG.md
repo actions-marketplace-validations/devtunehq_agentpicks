@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.20.0
+
+- Runs on your machine install the agent version you have for every agent.
+  Claude Code, Codex, OpenCode and Pi already did. The Antigravity CLI and
+  Muse Code now do too: the run downloads the vendor's build of your version,
+  checks it against the size and SHA-256 the vendor publishes, and checks
+  its `--version`. A version with no published SHA-256 is refused before any
+  sandbox starts, with the agent, the version and the fix. For Muse Code that
+  is any version other than the pinned one and the current `muse-stable`
+  release.
+- Antigravity CLI and Muse Code runs record your version as the agent version,
+  so a new version starts a new series, as it already did for the other
+  agents.
+- `doctor`, `try` and `init` refuse an agent version `run` would refuse, and
+  `doctor` gives `run`'s message as the fix.
+- `agentpicks agent-install --version <version|latest>` prints checked install
+  lines for a chosen release or the latest one. Without `--version` it prints
+  the pinned versions, as before, with no network call.
+- The GitHub Action has an `agent-version` input, `latest` by default.
+  `install-agent: true` installs that version of each agent, checking its
+  size as well as its SHA-256.
+- Lookups on `api.github.com` send `GITHUB_TOKEN`, or else `GH_TOKEN`, when
+  one is set, and only to that host. The Action passes its `github.token`.
+
 ## 0.19.0
 
 - `agentpicks compare-sdk` checks one integration task against a baseline

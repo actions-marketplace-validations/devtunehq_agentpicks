@@ -484,7 +484,7 @@ function isFile(path: string) {
  * A transport failure's code (`ECONNRESET`, `ENOTFOUND`) or its error's name, never its message,
  * which can quote a header and so the key or token.
  */
-function transportCode(error: unknown): string {
+export function transportCode(error: unknown): string {
   if (!(error instanceof Error)) return 'unknown error';
   if (error.name === 'TimeoutError') return 'timed out';
   const code =

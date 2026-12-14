@@ -7,7 +7,8 @@
  * each Linux build's URL, size and SHA-256 (src/run/antigravity-lock.ts, src/run/muse-code-lock.ts). `--file` refreshes
  * only the Claude Code and Codex pins, in the recipe file it names. A maintainer step in a release PR, which the CLI
  * never imports. It asks every source before it writes, and writes nothing when a source fails, answers with
- * something other than a release, or a file doesn't pin a version exactly where it expects. The recipes are what
+ * something other than a release, or a file doesn't pin a version exactly where it expects. The sources and the
+ * checks each answer passes are agent-releases.mts's, which the hosted Sunday pin refresh asks too. The recipes are what
  * the committed agent-tools and pi-tools locks are generated from, so those are regenerated after it
  * (docs/runbooks/npm-packages.md § Agent Picks).
  */
@@ -18,37 +19,39 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
-import { z } from 'zod';
+import {
+  AGENT_PIN_PACKAGES,
+  ANTIGRAVITY_RELEASE_URL,
+  antigravityRelease,
+  type AntigravityRelease,
+  type Build,
+  checkOpencodeLock,
+  checkOpencodePins,
+  escaped,
+  matchesOf,
+  MUSE_CODE_CHANNEL_URL,
+  museCodeBuildFile,
+  museCodeRelease,
+  type MuseCodeRelease,
+  NPM_LOCKFILE_ARGS,
+  opencodeRelease,
+  PI_PACKAGE,
+  type PinnedPackage,
+  pinsOf,
+  repin,
+  repinOpencode,
+} from '@devtune/agentpicks/releases';
 
-/** The npm packages whose pins the script refreshes in the agent tools recipe. */
-export const AGENT_PIN_PACKAGES = [
-  '@anthropic-ai/claude-code',
-  '@openai/codex',
-] as const;
-type PinnedPackage = (typeof AGENT_PIN_PACKAGES)[number];
-const PI_PACKAGE = '@earendil-works/pi-coding-agent';
-const OPENCODE_PACKAGES = ['opencode-ai', '@opencode-ai/plugin'] as const;
-/**
- * The OpenCode lock entries the sandbox install links, each at the OpenCode version: the CLI and plugin, and the Linux
- * binary for each sandbox CPU (INSTALL_OPENCODE_SH on x86-64, its arm64 swap in AARCH64_BUILDS).
- */
-const OPENCODE_LOCKED = [
-  ...OPENCODE_PACKAGES,
-  'opencode-linux-x64-baseline',
-  'opencode-linux-arm64',
-];
-export const ANTIGRAVITY_RELEASE_URL =
-  'https://api.github.com/repos/google-antigravity/antigravity-cli/releases/latest';
-const ANTIGRAVITY_DOWNLOADS =
-  'https://github.com/google-antigravity/antigravity-cli/releases/download';
-export const MUSE_CODE_CHANNEL_URL =
-  'https://api.meta.ai/muse-code/channels/muse-stable';
-
-/** A release version as the npm pins and Antigravity CLI tags write it, with no range or prerelease tag. */
-const RELEASE_VERSION = /^\d+\.\d+\.\d+$/;
-/** A Muse Code release version, such as 1.4.28-R10562.1. */
-const MUSE_CODE_VERSION = /^\d+\.\d+\.\d+-R\d+\.\d+$/;
-const SHA256 = /^[0-9a-f]{64}$/;
+export {
+  AGENT_PIN_PACKAGES,
+  ANTIGRAVITY_RELEASE_URL,
+  type AntigravityRelease,
+  antigravityRelease,
+  type Build,
+  MUSE_CODE_CHANNEL_URL,
+  type MuseCodeRelease,
+  museCodeRelease,
+};
 
 /** The files the script reads and rewrites; specs point them at copies. */
 export const PIN_FILES = {
@@ -93,18 +96,11 @@ function npmLockfile(packageJson: string): string {
   const dir = mkdtempSync(join(tmpdir(), 'agentpicks-opencode-lock-'));
   try {
     writeFileSync(join(dir, 'package.json'), packageJson);
-    execFileSync(
-      'npm',
-      [
-        'install',
-        '--package-lock-only',
-        '--ignore-scripts',
-        '--no-audit',
-        '--no-fund',
-        '--registry=https://registry.npmjs.org/',
-      ],
-      { cwd: dir, stdio: ['ignore', 'ignore', 'inherit'], timeout: 300_000 },
-    );
+    execFileSync('npm', NPM_LOCKFILE_ARGS, {
+      cwd: dir,
+      stdio: ['ignore', 'ignore', 'inherit'],
+      timeout: 300_000,
+    });
     return readFileSync(join(dir, 'package-lock.json'), 'utf8');
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -116,72 +112,6 @@ const LIVE_SOURCES: ReleaseSources = {
   json: curlJson,
   npmLockfile,
 };
-
-/** Throws unless `found` is a release version as `pattern` takes one; `gave` says where it came from. */
-function releaseVersion(
-  found: string,
-  gave: (found: string) => string,
-  pattern = RELEASE_VERSION,
-): string {
-  if (!pattern.test(found))
-    throw new Error(
-      `${gave(JSON.stringify(found))}, which isn't a release version; nothing written.`,
-    );
-  return found;
-}
-
-/** Where an npm version came from, as a refusal names it. */
-const npmGave = (pkg: string) => (found: string) =>
-  `npm gave ${found} as the latest ${pkg}`;
-
-const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
-
-/** Each `"<package>": "<version>"` pin of `pkg` in a source file. */
-const pinPattern = (pkg: string) =>
-  new RegExp(`"${escaped(pkg)}": "([^"]*)"`, 'g');
-
-/** The matches of `pattern` in `source`; throws unless there are exactly `count`. */
-function matchesOf(
-  source: string,
-  pattern: RegExp,
-  what: string,
-  count = 1,
-): RegExpExecArray[] {
-  const found = [...source.matchAll(pattern)];
-  if (found.length !== count)
-    throw new Error(
-      `Expected ${count === 1 ? 'one' : count} ${what}, found ${found.length}; nothing written.`,
-    );
-  return found;
-}
-
-function pinsOf<P extends string>(
-  source: string,
-  packages: readonly P[],
-): Record<P, string> {
-  const pins = {} as Record<P, string>;
-  for (const pkg of packages)
-    pins[pkg] = matchesOf(source, pinPattern(pkg), `pin of ${pkg}`)[0]![1]!;
-  return pins;
-}
-
-/** `source` with each package pinned at the version `latest` gives for it, all asked and checked before rewriting. */
-function repin<P extends string>(
-  source: string,
-  packages: readonly P[],
-  latest: (pkg: P) => string,
-): { source: string; changes: { pkg: P; from: string; to: string }[] } {
-  const from = pinsOf(source, packages);
-  const changes = packages.map((pkg) => ({
-    pkg,
-    from: from[pkg],
-    to: releaseVersion(latest(pkg), npmGave(pkg)),
-  }));
-  let rewritten = source;
-  for (const { pkg, to } of changes)
-    rewritten = rewritten.replace(pinPattern(pkg), `"${pkg}": "${to}"`);
-  return { source: rewritten, changes };
-}
 
 /** The version `source` pins each agent tools package at; throws unless it pins each exactly once. */
 export function readPins(source: string): Record<PinnedPackage, string> {
@@ -224,39 +154,8 @@ function unquoted(body: string): string {
 /** A file's `text: '…'` literals, as an OpenCode lock writes its package.json and package-lock.json. */
 const TEXT_LITERAL = /text: '((?:[^'\\\n]|\\.)*)'/g;
 const OPENCODE_VERSION_CONST = /export const OPENCODE_VERSION = '([^']*)';/g;
-const OPENCODE_VERSION_TEST = /test "\$\(opencode --version\)" = "([^"]*)"/g;
 const OPENCODE_LOCK_HEADER =
   /ABOUTME: OpenCode (\S+) CLI and plugin npm integrity lock/g;
-
-const opencodeLockfile = z.object({
-  packages: z
-    .object({
-      '': z.object({ dependencies: z.record(z.string(), z.string()) }),
-    })
-    .catchall(
-      z.object({
-        version: z.string().optional(),
-        integrity: z.string().optional(),
-      }),
-    ),
-});
-
-/** Throws unless `lockText` locks OpenCode's packages and its Linux x86-64 and arm64 binaries at `version`, each with an integrity. */
-function checkOpencodeLock(lockText: string, version: string) {
-  const lock = opencodeLockfile.parse(JSON.parse(lockText));
-  for (const pkg of OPENCODE_PACKAGES)
-    if (lock.packages[''].dependencies[pkg] !== version)
-      throw new Error(
-        `npm's OpenCode lockfile doesn't depend on ${pkg} ${version}; nothing written.`,
-      );
-  for (const pkg of OPENCODE_LOCKED) {
-    const entry = lock.packages[`node_modules/${pkg}`];
-    if (entry?.version !== version || !entry.integrity?.startsWith('sha512-'))
-      throw new Error(
-        `npm's OpenCode lockfile doesn't lock ${pkg} ${version} with a sha512 integrity; nothing written.`,
-      );
-  }
-}
 
 /**
  * The OpenCode lock file `source` with its package.json and package-lock.json texts, and the version its header
@@ -317,9 +216,9 @@ function piRefresh(read: Read, sources: ReleaseSources): AgentRefresh {
 }
 
 /**
- * OpenCode's version in opencode.ts (the constant and the version setup checks) and its lock file, which pins the CLI
- * and its plugin at that version with the lockfile npm resolves for them. Both packages publish each release, so
- * npm's latest of each has to agree.
+ * OpenCode's version in opencode.ts (OPENCODE_VERSION, which setup checks the CLI against when it installs this code's
+ * pins) and its lock file, which pins the CLI and its plugin at that version with the lockfile npm resolves for them.
+ * Both packages publish each release, so npm's latest of each has to agree.
  */
 function opencodeRefresh(read: Read, sources: ReleaseSources): AgentRefresh {
   const launch = read('opencode');
@@ -329,44 +228,21 @@ function opencodeRefresh(read: Read, sources: ReleaseSources): AgentRefresh {
     OPENCODE_VERSION_CONST,
     'OPENCODE_VERSION',
   )[0]![1]!;
-  const checked = matchesOf(
-    launch,
-    OPENCODE_VERSION_TEST,
-    'opencode --version check',
-  )[0]![1]!;
   const [packageJson] = opencodeLockTexts(lockSource);
-  const pins = z
-    .object({ dependencies: z.record(z.string(), z.string()) })
-    .parse(JSON.parse(packageJson)).dependencies;
-  if (checked !== from || OPENCODE_PACKAGES.some((pkg) => pins[pkg] !== from))
-    throw new Error(
-      `opencode.ts pins OpenCode ${from}, which its --version check (${checked}) or its lock's package.json doesn't match; nothing written.`,
-    );
-  const [cli, plugin] = OPENCODE_PACKAGES.map((pkg) =>
-    releaseVersion(sources.npmLatest(pkg), npmGave(pkg)),
-  );
-  if (cli !== plugin)
-    throw new Error(
-      `npm's latest opencode-ai is ${cli} and @opencode-ai/plugin ${plugin}, which OpenCode publishes together; nothing written.`,
-    );
-  const to = cli!;
+  checkOpencodePins(packageJson, from, 'opencode.ts');
+  const to = opencodeRelease(sources.npmLatest);
   const changes = [{ name: 'opencode-ai', from, to }];
   if (to === from) return { changes, writes: {} };
-  const nextPackageJson = packageJson.replaceAll(`"${from}"`, `"${to}"`);
+  const nextPackageJson = repinOpencode(packageJson, from, to);
   const lockText = sources.npmLockfile(nextPackageJson);
   checkOpencodeLock(lockText, to);
   return {
     changes,
     writes: {
-      opencode: launch
-        .replace(
-          OPENCODE_VERSION_CONST,
-          `export const OPENCODE_VERSION = '${to}';`,
-        )
-        .replace(
-          OPENCODE_VERSION_TEST,
-          `test "$(opencode --version)" = "${to}"`,
-        ),
+      opencode: launch.replace(
+        OPENCODE_VERSION_CONST,
+        `export const OPENCODE_VERSION = '${to}';`,
+      ),
       opencodeLock: writeOpencodeLock(
         lockSource,
         to,
@@ -376,9 +252,6 @@ function opencodeRefresh(read: Read, sources: ReleaseSources): AgentRefresh {
     },
   };
 }
-
-/** One Linux build a binary agent's lock pins. */
-export type Build = { url: string; size: number; sha256: string };
 
 /** A size as the lock files write it, with `_` between each group of three digits. */
 const grouped = (size: number) =>
@@ -412,56 +285,6 @@ function constVersion(source: string, name: string) {
     'g',
   );
   return matchesOf(source, block, `${name} version`)[0]![1]!;
-}
-
-/** Antigravity CLI's latest release, its Linux x86-64 and arm64 tarballs. */
-export type AntigravityRelease = { version: string; x64: Build; arm64: Build };
-
-const githubRelease = z.object({
-  tag_name: z.string(),
-  draft: z.boolean(),
-  prerelease: z.boolean(),
-  assets: z.array(
-    z.object({
-      name: z.string(),
-      size: z.number().int().positive(),
-      digest: z.string().nullable(),
-      browser_download_url: z.string(),
-    }),
-  ),
-});
-
-/** The release GitHub answers with, checked: a published release version with both tarballs and their SHA-256. */
-export function antigravityRelease(json: unknown): AntigravityRelease {
-  const release = githubRelease.parse(json);
-  const version = releaseVersion(
-    release.tag_name,
-    (found) => `GitHub gave ${found} as Antigravity CLI's latest release`,
-  );
-  if (release.draft || release.prerelease)
-    throw new Error(
-      `Antigravity CLI ${version} is a draft or prerelease on GitHub; nothing written.`,
-    );
-  const build = (name: string): Build => {
-    const asset = release.assets.find((each) => each.name === name);
-    const sha256 = asset?.digest?.replace(/^sha256:/, '');
-    const url = `${ANTIGRAVITY_DOWNLOADS}/${version}/${name}`;
-    if (
-      !asset ||
-      !asset.digest?.startsWith('sha256:') ||
-      !SHA256.test(sha256 ?? '') ||
-      asset.browser_download_url !== url
-    )
-      throw new Error(
-        `Antigravity CLI ${version}'s GitHub release has no ${name} at ${url} with a SHA-256 digest; nothing written.`,
-      );
-    return { url, size: asset.size, sha256: sha256! };
-  };
-  return {
-    version,
-    x64: build('agy_cli_linux_x64.tar.gz'),
-    arm64: build('agy_cli_linux_arm64.tar.gz'),
-  };
 }
 
 /** antigravity-lock.ts's `source` pinning `release`, its header naming the release's page. */
@@ -498,96 +321,23 @@ function antigravityRefresh(read: Read, sources: ReleaseSources): AgentRefresh {
   };
 }
 
-/** Muse Code's `muse-stable` release, its Linux x86-64 and aarch64 binaries. */
-export type MuseCodeRelease = { version: string; x86: Build; aarch64: Build };
-
-const museChannel = z.object({
-  version: z.string(),
-  manifest_url: z.string(),
-  state: z.string(),
-});
-const museBuild = z.object({
-  url: z.string(),
-  checksum: z.string(),
-  size: z.number().int().positive(),
-});
-const museManifest = z.object({
-  version: z.string(),
-  checksum_algorithm: z.string(),
-  artifacts: z.object({ x86_linux: museBuild, aarch64_linux: museBuild }),
-});
-
 /** The `file` each Muse Code build's download URL names in muse-code-lock.ts's `source`. */
 export function museCodeFiles(source: string): {
   x86: string;
   aarch64: string;
 } {
-  const file = (name: string) => {
-    const url = matchesOf(
-      source,
-      new RegExp(`export const ${name} = \\{\\n[^}]*?  url: '([^']*)',`, 'g'),
-      `${name} url`,
-    )[0]![1]!;
-    const named = URL.canParse(url)
-      ? new URL(url).searchParams.get('file')
-      : null;
-    if (!named)
-      throw new Error(`${name}'s url names no file; nothing written.`);
-    return named;
-  };
+  const file = (name: string) =>
+    museCodeBuildFile(
+      matchesOf(
+        source,
+        new RegExp(`export const ${name} = \\{\\n[^}]*?  url: '([^']*)',`, 'g'),
+        `${name} url`,
+      )[0]![1]!,
+      name,
+    );
   return {
     x86: file('MUSE_CODE_LOCK'),
     aarch64: file('MUSE_CODE_AARCH64_LOCK'),
-  };
-}
-
-/**
- * Muse Code's public `muse-stable` release from its channel and the manifest the channel names, checked: each Linux
- * build's URL names the release and the file `files` gives (museCodeFiles, as the committed lock names them).
- */
-export function museCodeRelease(
-  json: (url: string) => unknown,
-  files: { x86: string; aarch64: string },
-): MuseCodeRelease {
-  const channel = museChannel.parse(json(MUSE_CODE_CHANNEL_URL));
-  const version = releaseVersion(
-    channel.version,
-    (found) => `Meta gave ${found} as Muse Code's muse-stable version`,
-    MUSE_CODE_VERSION,
-  );
-  if (
-    channel.state !== 'public' ||
-    !channel.manifest_url.startsWith('https://')
-  )
-    throw new Error(
-      `Muse Code's muse-stable channel isn't public with an HTTPS manifest; nothing written.`,
-    );
-  const manifest = museManifest.parse(json(channel.manifest_url));
-  if (manifest.version !== version || manifest.checksum_algorithm !== 'sha256')
-    throw new Error(
-      `Muse Code's manifest is for ${manifest.version} with ${manifest.checksum_algorithm} checksums, not ${version} with sha256; nothing written.`,
-    );
-  // Each build's URL names its release and file, as the committed lock's do.
-  const build = (
-    { url, checksum, size }: z.infer<typeof museBuild>,
-    file: string,
-  ): Build => {
-    const query = URL.canParse(url) ? new URL(url) : null;
-    if (
-      query?.protocol !== 'https:' ||
-      query.searchParams.get('version') !== version ||
-      query.searchParams.get('file') !== file ||
-      !SHA256.test(checksum)
-    )
-      throw new Error(
-        `Muse Code ${version}'s manifest names no ${file} build with an HTTPS URL for ${version} and a SHA-256; nothing written.`,
-      );
-    return { url, size, sha256: checksum };
-  };
-  return {
-    version,
-    x86: build(manifest.artifacts.x86_linux, files.x86),
-    aarch64: build(manifest.artifacts.aarch64_linux, files.aarch64),
   };
 }
 

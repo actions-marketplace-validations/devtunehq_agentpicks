@@ -6,17 +6,84 @@ import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { AGENT_NPM_PACKAGES, type VersionedAgent } from '../run/agent-version';
 import { ANTIGRAVITY_LOCK } from '../run/antigravity-lock';
 import { MUSE_CODE_AARCH64_LOCK, MUSE_CODE_LOCK } from '../run/muse-code-lock';
-import { agentInstall, lockedNpmVersion } from './agent-install';
+import {
+  agentInstall,
+  agentInstallAt,
+  lockedNpmVersion,
+} from './agent-install';
 import { fakeHost } from './fake-host';
 import { main } from './main';
 import { createCliContext, tempDirFixture } from './test-utils/cli-harness';
 
 const LINUX_X64 = { platform: 'linux', arch: 'x64' } as const;
+const RELEASES =
+  'https://api.github.com/repos/google-antigravity/antigravity-cli/releases';
+const CHANNEL = 'https://api.meta.ai/muse-code/channels/muse-stable';
+const MANIFEST = 'https://muse.example/manifest.json';
+const MUSE = '9.4.0-R1234.5';
+
+const githubRelease = (tag: string) => ({
+  tag_name: tag,
+  draft: false,
+  prerelease: false,
+  assets: ['agy_cli_linux_x64.tar.gz', 'agy_cli_linux_arm64.tar.gz'].map(
+    (name, i) => ({
+      name,
+      size: 1000 + i,
+      digest: `sha256:${String(i).repeat(64)}`,
+      browser_download_url: `https://github.com/google-antigravity/antigravity-cli/releases/download/${tag}/${name}`,
+    }),
+  ),
+});
+const museBuild = (file: string, digit: string) => ({
+  url: `https://lookaside.example/muse/?channel=muse&version=${MUSE}&file=${file}`,
+  checksum: digit.repeat(64),
+  size: 2000,
+});
+/** The registry and vendor answers `--version` reads: each npm agent at 9.9.9 for latest or 9.9.9. */
+const VENDORS: Record<string, unknown> = {
+  ...Object.fromEntries(
+    Object.values(AGENT_NPM_PACKAGES).flatMap(({ package: name }) =>
+      ['latest', '9.9.9'].map((spec) => [
+        `https://registry.npmjs.org/${name}/${spec}`,
+        { version: '9.9.9' },
+      ]),
+    ),
+  ),
+  [`${RELEASES}/latest`]: githubRelease('9.3.0'),
+  [`${RELEASES}/tags/9.3.0`]: githubRelease('9.3.0'),
+  [CHANNEL]: { version: MUSE, manifest_url: MANIFEST, state: 'public' },
+  [MANIFEST]: {
+    version: MUSE,
+    checksum_algorithm: 'sha256',
+    artifacts: {
+      x86_linux: museBuild('muse-x86-linux', 'c'),
+      aarch64_linux: museBuild('muse-aarch64-linux', 'd'),
+    },
+  },
+};
+
+/** Stubs the global fetch with `answers`; any other URL answers 404. */
+function stubFetch(answers: Record<string, unknown>): string[] {
+  const asked: string[] = [];
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+    const url = String(input);
+    asked.push(url);
+    return url in answers
+      ? Response.json(answers[url])
+      : new Response('{}', { status: 404 });
+  });
+  return asked;
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 const tmp = tempDirFixture('agentpicks-agent-install-');
 
 async function run(argv: string[], env: Record<string, string> = {}) {
@@ -43,7 +110,12 @@ function driftedPins(text: string): string[] {
         .flatMap((pin) => {
           const [, name, version] = /^(@?[^@]+)(?:@(.+))?$/.exec(pin) ?? [];
           const kind = name && AGENT_BY_PACKAGE.get(name);
-          return kind && version !== lockedNpmVersion(kind) ? [pin] : [];
+          // `<version>` stands for any version, as the install table writes it.
+          return kind &&
+            version !== '<version>' &&
+            version !== lockedNpmVersion(kind)
+            ? [pin]
+            : [];
         }),
   );
 }
@@ -122,6 +194,157 @@ describe('agentpicks agent-install', () => {
     expect(JSON.parse(actions.lines.join('\n'))).toEqual(
       agentInstall('muse-code', LINUX_X64),
     );
+  });
+
+  it('prints each agent at --version latest or a named version, looked up when it runs, and refuses a version it cannot check', async () => {
+    const asked = stubFetch(VENDORS);
+    const npmAgents = [
+      ['claude-code', '@anthropic-ai/claude-code', 'claude'],
+      ['codex', '@openai/codex', 'codex'],
+      ['opencode', 'opencode-ai', 'opencode'],
+      ['pi', '@earendil-works/pi-coding-agent', 'pi'],
+    ] as const;
+    for (const version of ['latest', '9.9.9'])
+      for (const [agent, name, command] of npmAgents) {
+        const printed = await run([
+          'agent-install',
+          agent,
+          '--version',
+          version,
+        ]);
+        expect(printed.code, printed.errors.join('\n')).toBe(0);
+        expect(JSON.parse(printed.lines.join('\n'))).toEqual({
+          agent,
+          command,
+          version: '9.9.9',
+          npm: `${name}@9.9.9`,
+        });
+      }
+    const agy = {
+      agent: 'antigravity',
+      command: 'agy',
+      version: '9.3.0',
+      url: 'https://github.com/google-antigravity/antigravity-cli/releases/download/9.3.0/agy_cli_linux_x64.tar.gz',
+      size: 1000,
+      sha256: '0'.repeat(64),
+      extract: 'antigravity',
+    };
+    for (const argv of [
+      ['antigravity', '--version', 'latest'],
+      ['agy', '--version=9.3.0'],
+    ]) {
+      const printed = await run(['agent-install', ...argv]);
+      expect(printed.code, printed.errors.join('\n')).toBe(0);
+      expect(JSON.parse(printed.lines.join('\n'))).toEqual(agy);
+    }
+    for (const version of ['latest', MUSE]) {
+      const printed = await run([
+        'agent-install',
+        'muse-code',
+        '--version',
+        version,
+      ]);
+      expect(JSON.parse(printed.lines.join('\n'))).toEqual({
+        agent: 'muse-code',
+        command: 'muse',
+        version: MUSE,
+        url: (
+          VENDORS[MANIFEST] as { artifacts: { x86_linux: { url: string } } }
+        ).artifacts.x86_linux.url,
+        size: 2000,
+        sha256: 'c'.repeat(64),
+      });
+    }
+    // The pins need no lookup.
+    asked.length = 0;
+    const pinned = await run([
+      'agent-install',
+      'muse-code',
+      '--version',
+      MUSE_CODE_LOCK.version,
+    ]);
+    expect(JSON.parse(pinned.lines.join('\n'))).toEqual({
+      agent: 'muse-code',
+      command: 'muse',
+      version: MUSE_CODE_LOCK.version,
+      url: MUSE_CODE_LOCK.url,
+      size: MUSE_CODE_LOCK.size,
+      sha256: MUSE_CODE_LOCK.sha256,
+    });
+    expect(asked).toEqual([]);
+
+    const dir = tmp.dir();
+    const two = join(dir, 'two.yaml');
+    writeFileSync(
+      two,
+      'from: error-tracking\nstacks: [nextjs]\nagents: [claude-code, antigravity]\n',
+    );
+    const listed = await run([
+      'agent-install',
+      '--job',
+      two,
+      '--version',
+      'latest',
+    ]);
+    expect(JSON.parse(listed.lines.join('\n'))).toEqual([
+      {
+        agent: 'claude-code',
+        command: 'claude',
+        version: '9.9.9',
+        npm: '@anthropic-ai/claude-code@9.9.9',
+      },
+      agy,
+    ]);
+
+    const refusals: [string[], string][] = [
+      [
+        ['muse-code', '--version', '1.4.25-R9361.1'],
+        `Meta publishes a SHA-256 for Muse Code only for its muse-stable release, ${MUSE}, so agentpicks won't install Muse Code 1.4.25-R9361.1 unchecked.`,
+      ],
+      [
+        ['antigravity', '--version', '9.2.0'],
+        "GitHub has no Antigravity CLI release 9.2.0, so agentpicks won't install Antigravity CLI 9.2.0 unchecked.",
+      ],
+      [['codex', '--version', '9.0.0'], 'npm has no @openai/codex 9.0.0.'],
+      [
+        ['codex', '--version', 'sk-secret pasted'],
+        'An agent version is latest or a release version',
+      ],
+      [
+        ['codex', '--version'],
+        'agentpicks agent-install --version takes one version, or latest',
+      ],
+      [
+        ['--job', two, '--version', '9.9.9'],
+        `${two} lists 2 agents, and a version names one agent's release. Use --version latest`,
+      ],
+    ];
+    for (const [argv, message] of refusals) {
+      const refused = await run(['agent-install', ...argv]);
+      expect(refused.code).toBe(1);
+      expect(refused.errors.join('\n')).toContain(message);
+      expect(refused.errors.join('\n')).not.toContain('sk-secret');
+    }
+    const mac = await agentInstallAt('antigravity', 'latest', {
+      platform: 'darwin',
+      arch: 'arm64',
+      env: {},
+    }).catch((error: Error) => error.message);
+    expect(mac).toBe(
+      'Antigravity CLI is built for Linux on x86-64 or arm64, and this machine is darwin on arm64. Run it on a Linux machine.',
+    );
+  });
+
+  it('prints the locked install without --version, with no lookup', async () => {
+    const asked = stubFetch({});
+    for (const agent of ['claude-code', 'antigravity', 'muse-code']) {
+      const printed = await run(['agent-install', agent]);
+      expect(JSON.parse(printed.lines.join('\n'))).toEqual(
+        agentInstall(agent, LINUX_X64),
+      );
+      expect(JSON.parse(printed.lines.join('\n'))).not.toHaveProperty('size');
+    }
+    expect(asked).toEqual([]);
   });
 
   it('supports --job file resolution, validates refusals, and verifies docs pin parity', async () => {

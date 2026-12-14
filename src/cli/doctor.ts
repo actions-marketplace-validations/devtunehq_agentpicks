@@ -26,7 +26,7 @@ import {
   type SandboxPlatform,
 } from '../sandbox/platform';
 import { modelFix, planAgent, type AgentPlan } from './agent-plan';
-import { PROVIDER_API_KEYS, resolveCredentials } from './credentials';
+import { PROVIDER_API_KEYS } from './credentials';
 import {
   devtuneConfigured,
   devtuneLogin,
@@ -57,7 +57,7 @@ import { RUNNER } from './help';
 import type { HostIo } from './host';
 import type { DockerRun } from './image';
 import { runRequirements, sandboxImageTag } from './image';
-import { CREDENTIAL_REFUSALS } from './init-detect';
+import { runRefusal } from './init-detect';
 import { agentpicksInvocation } from './invocation';
 import type { CliContext } from './main';
 import {
@@ -466,34 +466,29 @@ async function agentChecks(
     version: (path: string) => versions.get(path) ?? null,
   };
   const { agents } = discoverAgents(io);
-  const found = onPath.map(({ agent: definition, path }) => {
-    const agent = agents.find((a) => a.kind === definition.kind);
-    if (!agent)
+  const found = await Promise.all(
+    onPath.map(async ({ agent: definition, path }) => {
+      const agent = agents.find((a) => a.kind === definition.kind);
+      if (!agent)
+        return {
+          definition,
+          path,
+          version: null,
+          refusal: `${path} --version printed no version within doctor's ${AGENT_VERSION_TIMEOUT_MS / 1000} s limit. Run it yourself to see why: ${agentpicksInvocation(ctx.io.env)} run can't use an agent whose version it can't read.`,
+        };
+      const error = await runRefusal(agent, io);
+      // planAgent refuses only a model it can't run, which runRefusal already gave.
+      const plan = error instanceof AgentModelError ? null : planAgent(agent);
       return {
         definition,
         path,
-        version: null,
-        refusal: `${path} --version printed no version within doctor's ${AGENT_VERSION_TIMEOUT_MS / 1000} s limit. Run it yourself to see why: ${agentpicksInvocation(ctx.io.env)} run can't use an agent whose version it can't read.`,
+        version: agent.version,
+        refusal: error && agentRefusal(agent, error),
+        configPaths: agent.modelConfigPaths,
+        keys: providerKeys(agent, plan?.provider ?? null, io.env),
       };
-    let refusal: string | null = null;
-    let plan: AgentPlan | null = null;
-    try {
-      plan = planAgent(agent);
-      resolveCredentials(plan, io);
-    } catch (error) {
-      if (!CREDENTIAL_REFUSALS.some((refused) => error instanceof refused))
-        throw error;
-      refusal = agentRefusal(agent, error as Error);
-    }
-    return {
-      definition,
-      path,
-      version: agent.version,
-      refusal,
-      configPaths: agent.modelConfigPaths,
-      keys: providerKeys(agent, plan?.provider ?? null, io.env),
-    };
-  });
+    }),
+  );
   const ready = found.findIndex((f) => f.refusal === null);
   const readyAgents = found.flatMap((f) =>
     f.refusal === null ? [f.definition.aliases[0]!] : [],

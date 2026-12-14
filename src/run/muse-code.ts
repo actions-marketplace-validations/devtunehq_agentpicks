@@ -12,18 +12,27 @@ import { MUSE_CODE_LOCK } from './muse-code-lock';
  */
 export const MUSE_CODE_SELF_RUN_AUTH_PATH = `${SANDBOX_ROOT}/muse-home/config/muse/auth.json`;
 
-/** Downloads the pinned binary and refuses it unless its size and SHA-256 match the pin. */
-export const INSTALL_MUSE_CODE_SH = `#!/usr/bin/env bash
+/** Downloads the binary a pin set names and refuses it unless its size and SHA-256 match the pin. */
+export function installMuseCodeScript(build: {
+  url: string;
+  size: number;
+  sha256: string;
+}) {
+  return `#!/usr/bin/env bash
 set -euo pipefail
 S=/opt/agent-picks
 mkdir -p $S/muse-code $S/muse-home
-curl -fsSL --proto '=https' -o $S/muse-code/muse.download '${MUSE_CODE_LOCK.url}'
-test "$(wc -c < $S/muse-code/muse.download | tr -d ' ')" = ${MUSE_CODE_LOCK.size}
-echo '${MUSE_CODE_LOCK.sha256}  '$S/muse-code/muse.download | sha256sum -c - >/dev/null
+curl -fsSL --proto '=https' -o $S/muse-code/muse.download '${build.url}'
+test "$(wc -c < $S/muse-code/muse.download | tr -d ' ')" = ${build.size}
+echo '${build.sha256}  '$S/muse-code/muse.download | sha256sum -c - >/dev/null
 chmod 0755 $S/muse-code/muse.download
 mv $S/muse-code/muse.download $S/muse-code/muse
 ln -sf $S/muse-code/muse $S/node/bin/muse
 `;
+}
+
+/** install-muse-code.sh for this code's Muse Code. */
+export const INSTALL_MUSE_CODE_SH = installMuseCodeScript(MUSE_CODE_LOCK);
 
 /**
  * run-agent.sh owns the session, timeout and artifact collection around this command. Approvals and Muse Code's own

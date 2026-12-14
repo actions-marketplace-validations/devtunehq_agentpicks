@@ -57,10 +57,12 @@ export async function tryCommand(
   const flags = { agent, runs: 1, upload: false, out: DEFAULT_OUT_DIR };
   let plan: RunPlan;
   if ('category' in choice) {
-    plan = quickTryPlan(
-      { ...flags, category: choice.category },
-      ctx.cwd,
-      ctx.io,
+    plan = (
+      await quickTryPlan(
+        { ...flags, category: choice.category },
+        ctx.cwd,
+        ctx.io,
+      )
     ).plan;
   } else {
     plan = await planSetupRun(

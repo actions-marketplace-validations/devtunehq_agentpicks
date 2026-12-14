@@ -24,7 +24,7 @@ import {
   type BundleCheck,
   type BundleWorkingCall,
 } from '../bundle/schema';
-import { isVersionedAgent } from '../run/agent-version';
+import { overlayVersion } from '../run/agent-version';
 import { redactArtifacts } from '../run/artifact-redaction';
 import { AGENT_RUN_LIMITS, SANDBOX_LIFETIME_MIN } from '../run/limits';
 import { piDirectBaseUrl, piProviderConfig, writePiConfig } from '../run/pi';
@@ -178,6 +178,10 @@ export async function selfRun(input: SelfRunInput): Promise<SelfRunOutcome> {
     test.intent === 'use'
       ? null
       : AGENT_RUN_LIMITS[plan.agent.kind].earlyStopGraceSec;
+  const agentVersion = overlayVersion(
+    plan.agent.kind,
+    plan.agent.sandboxVersion,
+  );
   const job: SandboxRunJob = {
     id: runId,
     environment: test.environment,
@@ -186,10 +190,8 @@ export async function selfRun(input: SelfRunInput): Promise<SelfRunOutcome> {
     model: plan.model,
     prompt: test.prompt,
     confirmCall: asksForConfirmCall(test.intent, input.check?.workingCall),
-    // An agent with no npm release runs its pin.
-    ...(isVersionedAgent(plan.agent.kind)
-      ? { agentVersion: plan.agent.sandboxVersion }
-      : {}),
+    // The version the agent reports on the host, installed over its pin unless it is the pin.
+    ...(agentVersion ? { agentVersion } : {}),
     ...(repository
       ? {
           repository: {

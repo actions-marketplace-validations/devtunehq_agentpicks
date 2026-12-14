@@ -44,7 +44,7 @@ async function invoke(argv: string[]) {
 }
 
 describe('agentpicks try', () => {
-  it('resolves the Quickstart run: error-tracking in express with the first ready agent, flags passed on', () => {
+  it('resolves the Quickstart run: error-tracking in express with the first ready agent, flags passed on', async () => {
     const io = fakeHost({
       commands: { claude: '2.1.335 (Claude Code)' },
       env: { ANTHROPIC_API_KEY: 'sk-ant-env-secret-0001' },
@@ -57,7 +57,7 @@ describe('agentpicks try', () => {
     expect(quickstart).toEqual({ kind: 'category', args });
     // A script's `try "$JOB"` with JOB unset runs the Quickstart too.
     expect(parseTryArgs([''], {})).toEqual(args);
-    const { plan, chose } = quickTryPlan(args, cwd, io);
+    const { plan, chose } = await quickTryPlan(args, cwd, io);
     expect(
       plan.tests.map((t) => [t.category.slug, t.environment.slug]),
     ).toEqual([['error-tracking', 'express']]);
@@ -73,7 +73,7 @@ describe('agentpicks try', () => {
     ).toEqual({ kind: 'category', args: parseTryArgs(flags, {}) });
   });
 
-  it('resolves a named common job as run --from resolves it, flags passed on', () => {
+  it('resolves a named common job as run --from resolves it, flags passed on', async () => {
     const io = fakeHost({
       commands: { claude: '2.1.335 (Claude Code)' },
       env: { ANTHROPIC_API_KEY: 'sk-ant-env-secret-0001' },
@@ -88,7 +88,11 @@ describe('agentpicks try', () => {
         kind: 'category',
         args: parseTryArgs(['payments', ...flags], {}),
       });
-    const { plan } = quickTryPlan(parseTryArgs(['payments'], {}), cwd, io);
+    const { plan } = await quickTryPlan(
+      parseTryArgs(['payments'], {}),
+      cwd,
+      io,
+    );
     expect(
       plan.tests.map((t) => [t.category.slug, t.environment.slug]),
     ).toEqual([['payments', defaultStack('payments')]]);

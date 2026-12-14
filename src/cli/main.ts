@@ -168,7 +168,8 @@ export async function main(argv: string[], given: CliContext): Promise<number> {
     if (command === 'inspect') return inspectCommand(rest, ctx);
     if (command === 'catalogue') return catalogueCommand(rest, ctx);
     if (command === 'doctor') return await doctorCommand(rest, ctx);
-    if (command === 'agent-install') return agentInstallCommand(rest, ctx);
+    if (command === 'agent-install')
+      return await agentInstallCommand(rest, ctx);
     ctx.err(`agentpicks has no ${command} command.\n\n${usage(ctx.io.env)}`);
     return 1;
   } catch (error) {

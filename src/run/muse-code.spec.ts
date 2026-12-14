@@ -18,7 +18,7 @@ import { judgeAgentExit } from './sandbox-run';
 describe('Muse Code self-run redaction', () => {
   it('masks every value of the sign-in in every artifact, the ones not copied included', () => {
     const io = fakeHost({
-      commands: { muse: 'Muse Code 1.4.25\n' },
+      commands: { muse: 'Muse Code 1.4.25 (1.4.25-R9361.1)\n' },
       files: {
         [`${FAKE_HOME}/.config/muse/auth.json`]: JSON.stringify({
           schema_version: 1,

@@ -2,11 +2,14 @@
  * ABOUTME: Turns the chosen agent and model into what a run launches: the model id the job
  * carries, the provider an OpenCode or Pi run calls, and the model argument run-agent.sh takes.
  * OpenCode and Pi need a provider and a named model; Claude Code, Codex, the Antigravity CLI and
- * Muse Code take the model as given, `default` included.
+ * Muse Code take the model as given, `default` included. `planAgents` also checks each binary
+ * agent's version against its vendor's published build before a run starts anything.
  */
 import { OPENCODE_MODELS } from '../run/opencode-models';
-import type { HostAgent } from './discover';
+import { checkSandboxVersions } from './agent-releases';
+import { chooseAgent, type HostAgent } from './discover';
 import { AgentModelError } from './errors';
+import type { HostIo } from './host';
 
 export interface AgentPlan {
   agent: HostAgent;
@@ -39,6 +42,22 @@ export function planAgent(agent: HostAgent): AgentPlan {
     provider,
     modelArg: agent.kind === 'opencode' ? `${provider}/${model}` : model,
   };
+}
+
+/**
+ * Each agent a run chooses (`chooseAgent`), planned. A binary agent's version other than its pin installs only from a
+ * build its vendor publishes a SHA-256 for, so it is looked up and recorded here, before any sandbox starts.
+ */
+export async function planAgents(
+  choices: { agent?: string; model?: string }[],
+  io: HostIo,
+): Promise<AgentPlan[]> {
+  const plans = choices.map((choice) => planAgent(chooseAgent(io, choice)));
+  await checkSandboxVersions(
+    plans.map(({ agent }) => agent),
+    { env: io.env },
+  );
+  return plans;
 }
 
 function splitModel(agent: HostAgent): ['anthropic' | 'openai', string] {
