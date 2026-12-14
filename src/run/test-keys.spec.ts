@@ -3,10 +3,13 @@
  * working-call matching/grading/capping, and relay refusal splitting on keyed checks.
  */
 import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { RELAY_KEYS_PY } from '../assets/relay-addon';
+import { RELAY_ADDON_PY, RELAY_KEYS_PY } from '../assets/relay-addon';
 import { bundleLiveCalls } from '../cli/self-run';
 import { newerFieldsNote, setupFileSchema } from '../setup/schema';
 import {
@@ -278,6 +281,34 @@ print(json.dumps({"swaps": swaps, "scrubs": scrubs}))
       );
       expect(out.swaps).toEqual(SWAPS.map(([, , , , sent]) => sent));
       expect(out.scrubs).toEqual(SCRUBS.map(([, , , seen]) => seen));
+    },
+  );
+
+  it.skipIf(!python)(
+    'scrubs the key from the reason phrase in the Python relay addon',
+    () => {
+      const root = mkdtempSync(join(tmpdir(), 'agentpicks-addon-'));
+      // A stand-in for mitmproxy, which a host's python3 lacks: the hook reads only what the flow below carries.
+      const program = `import json, sys, types
+from types import SimpleNamespace as NS
+http = types.ModuleType("mitmproxy.http")
+sys.modules["mitmproxy"] = types.ModuleType("mitmproxy")
+sys.modules["mitmproxy"].http = sys.modules["mitmproxy.http"] = http
+json.dump({"keys": [{"value": ${JSON.stringify(KEY)}, "placeholder": ${JSON.stringify(PLACEHOLDER)}, "hosts": ["api.stripe.com"]}], "maxCalls": 10, "calls": ${JSON.stringify(join(root, 'calls'))}}, open(${JSON.stringify(join(root, 'config.json'))}, "w"))
+${RELAY_ADDON_PY.replace('ROOT = "/run/agentpicks-relay"', `ROOT = ${JSON.stringify(root)}`)}
+response = NS(status_code=200, raw_content=b"", headers=None, trailers=None, data=NS(reason=sys.stdin.read().encode()))
+Relay()._response(NS(response=response, websocket=None, metadata={}, error=None))
+print(response.data.reason.decode())
+`;
+      try {
+        const reason = execFileSync('python3', ['-I', '-c', program], {
+          input: `Bearer ${KEY}`,
+          encoding: 'utf8',
+        }).trim();
+        expect(reason).toBe(`Bearer ${PLACEHOLDER}`);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
     },
   );
 

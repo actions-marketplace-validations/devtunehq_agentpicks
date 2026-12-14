@@ -1,6 +1,6 @@
 /**
- * ABOUTME: Bare `try` matches the README Quickstart. Guided try on a fake machine previews one
- * local test and only starts it after confirmation.
+ * ABOUTME: `try [<common job>]` matches `run --from` of that common job, error-tracking when none is named, as the
+ * README Quickstart runs it. Guided try on a fake machine previews one local test and only starts it after confirmation.
  */
 import {
   existsSync,
@@ -21,7 +21,7 @@ import { fakeHost } from './fake-host';
 import { fakeRunMachine, KEY, normalisedRun } from './fake-run-machine';
 import { usage } from './help';
 import { main } from './main';
-import { quickTryPlan } from './quick-try';
+import { defaultStack, quickTryPlan } from './quick-try';
 import { resultRow } from './results';
 import { findBundles, readBundle } from './upload';
 
@@ -55,6 +55,8 @@ describe('agentpicks try', () => {
     });
     const args = parseTryArgs([], {});
     expect(quickstart).toEqual({ kind: 'category', args });
+    // A script's `try "$JOB"` with JOB unset runs the Quickstart too.
+    expect(parseTryArgs([''], {})).toEqual(args);
     const { plan, chose } = quickTryPlan(args, cwd, io);
     expect(
       plan.tests.map((t) => [t.category.slug, t.environment.slug]),
@@ -69,6 +71,40 @@ describe('agentpicks try', () => {
         env: {},
       }),
     ).toEqual({ kind: 'category', args: parseTryArgs(flags, {}) });
+  });
+
+  it('resolves a named common job as run --from resolves it, flags passed on', () => {
+    const io = fakeHost({
+      commands: { claude: '2.1.335 (Claude Code)' },
+      env: { ANTHROPIC_API_KEY: 'sk-ant-env-secret-0001' },
+    });
+    for (const flags of [[], ['--agent', 'codex', '--runs', '2', '--json']])
+      expect(
+        parseRunCommand(['--from', 'payments', ...flags], {
+          picker: true,
+          env: {},
+        }),
+      ).toEqual({
+        kind: 'category',
+        args: parseTryArgs(['payments', ...flags], {}),
+      });
+    const { plan } = quickTryPlan(parseTryArgs(['payments'], {}), cwd, io);
+    expect(
+      plan.tests.map((t) => [t.category.slug, t.environment.slug]),
+    ).toEqual([['payments', defaultStack('payments')]]);
+    expect(plan.agents).toEqual([{ agent: 'claude-code' }]);
+  });
+
+  it('refuses an unknown common job as run --from refuses it', async () => {
+    const tried = fakeRunMachine(cwd);
+    const fromRun = fakeRunMachine(cwd);
+    expect(await main(['try', 'bogus'], tried.ctx)).toBe(1);
+    expect(await main(['run', '--from', 'bogus'], fromRun.ctx)).toBe(1);
+    expect(tried.events).toEqual(fromRun.events);
+    expect(tried.events.join('\n')).toContain(
+      'There is no common job bogus. Choose one of: ',
+    );
+    expect(tried.created()).toBe(0);
   });
 
   it('prints what run --from error-tracking prints, run for run', async () => {
@@ -91,7 +127,7 @@ describe('agentpicks try', () => {
     );
   });
 
-  it('comes first in --help and refuses a job, --from or an unknown flag in its own name', async () => {
+  it('comes first in --help and refuses --from, a second argument or an unknown flag in its own name', async () => {
     const commands = usage({})
       .split('\n')
       .filter((l) => /^ {2}[a-z]/.test(l))
@@ -99,12 +135,12 @@ describe('agentpicks try', () => {
     expect(commands[0]).toBe('try');
     for (const [argv, error] of [
       [
-        ['try', 'error-tracking'],
-        'agentpicks try runs the common job error-tracking. To try another, run agentpicks run --from <common job>; to run a job, agentpicks run <job>.',
+        ['try', 'payments', 'ci'],
+        "Unexpected argument 'ci'. agentpicks try takes one common job; to run a job, agentpicks run <job>.",
       ],
       [
         ['try', '--from', 'ci'],
-        'agentpicks try runs the common job error-tracking. To try another, run agentpicks run --from <common job>; to run a job, agentpicks run <job>.',
+        'agentpicks try takes the common job without --from: agentpicks try <common job>.',
       ],
       [
         ['try', '--category', 'ci'],

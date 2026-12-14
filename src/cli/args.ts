@@ -144,25 +144,33 @@ export function parseRunArgs(
   return categoryArgs(values, '', env);
 }
 
-/** The common job the README Quickstart tries, which `agentpicks try` runs. */
+/** The common job `agentpicks try` runs when it names none, as the README Quickstart runs it. */
 export const QUICKSTART_JOB = 'error-tracking';
 
 /**
- * `agentpicks try`: the README Quickstart's `run --from error-tracking`, taking every other flag `run --from` takes.
- * It names no job and takes no --from, so it can't run anything else.
+ * `agentpicks try [<common job>]`: `run --from <common job>`, `QUICKSTART_JOB` when none is named or the name is empty
+ * (a script's `try "$JOB"` with JOB unset), taking every other flag `run --from` takes. The common job goes through
+ * `categoryArgs` unchecked, so an unknown one gets `run --from`'s refusal. It takes no --from and one common job at most.
  */
 export function parseTryArgs(
   argv: string[],
   env: HostIo['env'] = process.env,
 ): RunArgs {
   const { values, positionals } = readRunOptions(argv, env, 'try');
-  if (positionals.length > 0 || values.from !== undefined) {
-    const invocation = agentpicksInvocation(env);
+  const invocation = agentpicksInvocation(env);
+  if (values.from !== undefined)
     throw new UsageError(
-      `${invocation} try runs the common job ${QUICKSTART_JOB}. To try another, run ${invocation} run --from <common job>; to run a job, ${invocation} run <job>.`,
+      `${invocation} try takes the common job without --from: ${invocation} try <common job>.`,
     );
-  }
-  return categoryArgs({ ...values, from: QUICKSTART_JOB }, '', env);
+  if (positionals.length > 1)
+    throw new UsageError(
+      `Unexpected argument '${positionals[1]}'. ${invocation} try takes one common job; to run a job, ${invocation} run <job>.`,
+    );
+  return categoryArgs(
+    { ...values, from: positionals[0] || QUICKSTART_JOB },
+    '',
+    env,
+  );
 }
 
 /** `--from`'s flags, checked; `hint` follows the refusal of a missing common job. */

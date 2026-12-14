@@ -10,6 +10,7 @@ import type { SandboxPlatform } from '../sandbox/platform';
 import type { SandboxProvider } from '../sandbox/provider';
 import { agentInstallCommand } from './agent-install';
 import { catalogueCommand } from './catalogue-command';
+import { compareSdkCommand } from './compare-sdk';
 import { doctorCommand, type DoctorHost } from './doctor';
 import { helpFor, intro, RUNNER, usage } from './help';
 import { hostIo, type HostIo } from './host';
@@ -151,6 +152,7 @@ export async function main(argv: string[], given: CliContext): Promise<number> {
       return await initCommand(rest, { ...ctx, ask: ctx.ask ?? askLine });
     if (command === 'try') return await tryCommand(rest, ctx);
     if (command === 'run') return await runCommand(rest, ctx);
+    if (command === 'compare-sdk') return await compareSdkCommand(rest, ctx);
     if (command === 'upload') return await uploadCommand(rest, ctx);
     if (command === 'open') return await openCommand(rest, ctx);
     if (command === 'login') return await loginCommand(rest, ctx);

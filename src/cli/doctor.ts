@@ -26,7 +26,6 @@ import {
   type SandboxPlatform,
 } from '../sandbox/platform';
 import { modelFix, planAgent, type AgentPlan } from './agent-plan';
-import { QUICKSTART_JOB } from './args';
 import { PROVIDER_API_KEYS, resolveCredentials } from './credentials';
 import {
   devtuneConfigured,
@@ -195,9 +194,9 @@ export async function doctorCommand(
         ctx.out(`      ${line.status.padEnd(6)}${line.text}`);
     }
     // Not after a failure, and not on a disk doctor couldn't measure: run measures it and refuses one without room.
-    // The README Quickstart's run, which runs in express (quick-try.ts's defaultStack), naming --agent only where
-    // `run --from` would pick another. A --from run uploads nothing, and refuses under AGENTPICKS_REQUIRE_UPLOAD
-    // without --no-upload (run-command.ts).
+    // The README Quickstart's `try`, which runs error-tracking in express (quick-try.ts's defaultStack), naming --agent
+    // only where `try` would pick another. `try` uploads nothing, and refuses under AGENTPICKS_REQUIRE_UPLOAD without
+    // --no-upload (run-command.ts).
     const diskOk = checks.some(
       (c) => c.check === 'docker-disk' && c.status === 'ok',
     );
@@ -205,7 +204,7 @@ export async function doctorCommand(
     if (ok && diskOk && firstReady) {
       ctx.out('');
       ctx.out(
-        `Next: ${invocation} run --from ${QUICKSTART_JOB}${agents.firstReadyIsDefault ? '' : ` --agent ${firstReady}`}${ctx.io.env.AGENTPICKS_REQUIRE_UPLOAD ? ' --no-upload' : ''}`,
+        `Next: ${invocation} try${agents.firstReadyIsDefault ? '' : ` --agent ${firstReady}`}${ctx.io.env.AGENTPICKS_REQUIRE_UPLOAD ? ' --no-upload' : ''}`,
       );
     }
   }
@@ -427,7 +426,7 @@ function diskCheck(
  * the same checks `run` makes before its first container. The `--version` probes run at once with a
  * short timeout. One not ready is a warning while another is ready, and a failure when none is.
  * `readyAgents` lists the ready agents by their `--agent` names in this order.
- * `firstReadyIsDefault`, whether `run --from` without --agent picks it too (firstReadyAgent): no agent before it had a
+ * `firstReadyIsDefault`, whether `try` without --agent picks it too (firstReadyAgent): no agent before it had a
  * version doctor couldn't read in time.
  */
 async function agentChecks(

@@ -1,6 +1,6 @@
 /**
- * ABOUTME: Covers `ensureAgentImage`, `agentImageProvider`, `removeOlderImages`, `cleanupDocker`,
- * `removeSessionContainers`, and `runRequirements` against recording fake Docker implementations.
+ * ABOUTME: Covers `ensureAgentImage`, `agentImageProvider`, `removeOlderImages`, `removeSupersededAgentImages`,
+ * `cleanupDocker`, `removeSessionContainers`, and `runRequirements` against recording fake Docker implementations.
  */
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
@@ -13,6 +13,7 @@ import { runInSandbox } from '../run/sandbox-run';
 import type { DockerResult } from '../sandbox/docker';
 import type { SandboxPlatform } from '../sandbox/platform';
 import { SandboxSetupError } from '../sandbox/provider';
+import { removeSupersededAgentImages } from './agent-image-removal';
 import { FAKE_DOCKER_DIR, fakeHost } from './fake-host';
 import {
   agentImageProvider,
@@ -473,10 +474,71 @@ describe('agentImageProvider', () => {
     ).rejects.toThrow('This operation was aborted');
     expect(base.calls).toHaveLength(afterCancel);
   });
+  it("builds the image again, once, for the runs that find another agentpicks's build removed it", async () => {
+    const store = imageStore();
+    await store.build([
+      'build',
+      '--label',
+      'dev.devtune.agentpicks=image',
+      '--label',
+      'dev.devtune.agentpicks.version=0.6.0',
+      '--tag',
+      SANDBOX,
+      '/pkg/docker',
+    ]);
+    const started: string[] = [];
+    const forRun = agentImageProvider({
+      sandbox: SANDBOX,
+      agent: CODEX,
+      platform: 'linux/amd64',
+      run: store.run,
+      provider: (tag) => ({
+        name: 'docker',
+        create: async () => {
+          started.push(tag);
+          throw new Error('the fake starts nothing');
+        },
+        get: async () => {
+          throw new Error('unused');
+        },
+      }),
+    });
+    const builds = () => store.calls.filter((c) => c[0] === 'build').length;
+    const first = forRun(() => {}).create({ timeoutMin: 1 });
+    await expect(first).rejects.toThrow('the fake starts nothing');
+    const [tag] = started;
+    expect(builds()).toBe(1);
+    // Another agentpicks's build of a newer Codex removes it while no run of this one holds a container.
+    const newer = await ensure({
+      run: store.run,
+      agent: { ...CODEX, sandboxVersion: '0.174.0' },
+    });
+    expect(store.images.map((i) => i.ref)).toEqual([SANDBOX, newer]);
+    const stages: string[][] = [[], []];
+    await Promise.all(
+      stages.map((log) =>
+        expect(
+          forRun((l) => log.push(stageLabel(l))).create({ timeoutMin: 1 }),
+        ).rejects.toThrow('the fake starts nothing'),
+      ),
+    );
+    expect(builds()).toBe(3);
+    expect(started).toEqual([tag, tag, tag]);
+    // Built again without removing the other agentpicks's image in turn.
+    expect(store.images.map((i) => i.ref)).toEqual([SANDBOX, newer, tag]);
+    expect(stages.flat().sort()).toEqual([
+      'Installing Codex 0.173.0 into a cached image (once per version)',
+      'Starting the sandbox',
+      'Starting the sandbox',
+      "Waiting for Codex's image",
+    ]);
+  });
 });
 
 function imageStore(platform: SandboxPlatform = 'linux/amd64') {
   const images: { id: string; ref: string; labels: Map<string, string> }[] = [];
+  /** The image each container, running or stopped, was made from, by tag. */
+  const containers: string[] = [];
   const land = (args: string[]) => {
     const ref = args[args.indexOf('--tag') + 1]!;
     const df = join(args.at(-1)!, 'Dockerfile');
@@ -493,7 +555,9 @@ function imageStore(platform: SandboxPlatform = 'linux/amd64') {
     ]);
     images.push({ id: `sha256:${images.length + 1}`, ref, labels });
   };
+  const calls: string[][] = [];
   const run: DockerRun = async (args) => {
+    calls.push(args);
     const [cmd, sub] = args;
     if (cmd === 'build') land(args);
     if (cmd === 'run') return { ...OK, stdout: '50000000000\n' };
@@ -522,19 +586,47 @@ function imageStore(platform: SandboxPlatform = 'linux/amd64') {
               i.labels.has(key!) &&
               (value === undefined || i.labels.get(key!) === value),
           )
-          .map((i) => `${i.id} ${i.ref}`)
+          .map((i) =>
+            args.at(-1) === '{{.Repository}}:{{.Tag}}'
+              ? i.ref
+              : `${i.id} ${i.ref}`,
+          )
           .join('\n'),
       };
     }
+    if (cmd === 'ps') {
+      const ancestor = args
+        .find((a) => a.startsWith('ancestor='))
+        ?.slice('ancestor='.length);
+      return {
+        ...OK,
+        stdout: containers
+          .flatMap((ref, i) => (ref === ancestor ? [`c${i}\n`] : []))
+          .join(''),
+      };
+    }
     if (cmd === 'image' && sub === 'rm')
-      for (const ref of args.slice(3))
-        images.splice(
-          images.findIndex((i) => i.ref === ref || i.id === ref),
-          1,
-        );
+      for (const ref of args.slice(2).filter((a) => !a.startsWith('--'))) {
+        const at = images.findIndex((i) => i.ref === ref || i.id === ref);
+        if (at < 0) return { ...OK, exitCode: 1, stderr: 'No such image' };
+        // As Docker does, unforced: an image a container was made from stays.
+        if (!args.includes('--force') && containers.includes(images[at]!.ref))
+          return {
+            ...OK,
+            exitCode: 1,
+            stderr: `conflict: unable to remove repository reference "${ref}" (must force)`,
+          };
+        images.splice(at, 1);
+      }
     return OK;
   };
-  return { run, build: async (args: string[]) => (land(args), BUILT), images };
+  return {
+    run,
+    build: async (args: string[]) => (land(args), BUILT),
+    images,
+    containers,
+    calls,
+  };
 }
 
 describe('removeOlderImages', () => {
@@ -597,6 +689,9 @@ describe('removeOlderImages', () => {
         return store2.run(args, opts);
       },
     });
+    // removeOlderImages kept mine, built on this version's earlier sandbox build.
+    expect(store2.images.map((i) => i.ref)).toContain(mine);
+    // The same agent on the rebuilt sandbox image supersedes it (`removeSupersededAgentImages`).
     const theirs = await ensure({ run: store2.run });
     expect(theirs).not.toBe(mine);
     let landed = '';
@@ -618,7 +713,6 @@ describe('removeOlderImages', () => {
     expect(store2.images.map((i) => i.ref)).toEqual([
       '<none>:<none>',
       SANDBOX,
-      mine,
       theirs,
       landed,
     ]);
@@ -647,6 +741,132 @@ describe('removeOlderImages', () => {
     ]);
     expect(await removeOlderImages('0.2.0', d2.run)).toEqual([]);
     expect(d2.calls.some((c) => c[1] === 'rm')).toBe(false);
+  });
+});
+
+describe('removeSupersededAgentImages', () => {
+  const sandboxIn = (store: ReturnType<typeof imageStore>, version = '0.6.0') =>
+    store.build([
+      'build',
+      '--label',
+      'dev.devtune.agentpicks=image',
+      '--label',
+      `dev.devtune.agentpicks.version=${version}`,
+      '--tag',
+      `agentpicks-sandbox:${version}`,
+      '/pkg/docker',
+    ]);
+  const codexAt = (sandboxVersion: string) => ({ ...CODEX, sandboxVersion });
+  const CLAUDE = {
+    kind: 'claude_code',
+    name: 'Claude Code',
+    sandboxVersion: '2.1.346',
+  } as const;
+  const refs = (store: ReturnType<typeof imageStore>) =>
+    store.images.map((i) => i.ref);
+
+  it("removes an agent's other images on its sandbox image tag once its new one is in place, and no other agent's", async () => {
+    const store = imageStore();
+    await sandboxIn(store);
+    await ensure({ run: store.run, agent: codexAt('0.173.0') });
+    const claude = await ensure({ run: store.run, agent: CLAUDE });
+    const v2 = await ensure({ run: store.run, agent: codexAt('0.174.0') });
+    expect(refs(store)).toEqual([SANDBOX, claude, v2]);
+    // Reusing an image that is already built removes nothing.
+    const rms = () => store.calls.filter((c) => c[1] === 'rm').length;
+    const before = rms();
+    expect(await ensure({ run: store.run, agent: CLAUDE })).toBe(claude);
+    expect(rms()).toBe(before);
+  });
+
+  it('keeps an image a container was made from until a later build finds it unused, and one Docker refuses to remove', async () => {
+    const store = imageStore();
+    await sandboxIn(store);
+    const v1 = await ensure({ run: store.run, agent: codexAt('0.173.0') });
+    store.containers.push(v1);
+    const v2 = await ensure({ run: store.run, agent: codexAt('0.174.0') });
+    expect(refs(store)).toEqual([SANDBOX, v1, v2]);
+    expect(store.calls.some((c) => c[1] === 'rm' && c[2] === v1)).toBe(false);
+    store.containers.length = 0;
+    const v3 = await ensure({ run: store.run, agent: codexAt('0.175.0') });
+    expect(refs(store)).toEqual([SANDBOX, v3]);
+
+    // A container made between the check and the removal: Docker refuses it, unforced, and the rest still go.
+    const docker = fakeDocker([
+      [
+        'image ls',
+        {
+          stdout: `${SANDBOX}-codex-0.173.0-0123456789ab\n${SANDBOX}-codex-0.174.0-0123456789ab\n<none>:<none>\n`,
+        },
+      ],
+      [
+        `image rm ${SANDBOX}-codex-0.173.0`,
+        { exitCode: 1, stderr: 'conflict: unable to remove (must force)' },
+      ],
+    ]);
+    expect(
+      await removeSupersededAgentImages(
+        SANDBOX,
+        'codex',
+        `${SANDBOX}-codex-0.175.0-0123456789ab`,
+        docker.run,
+      ),
+    ).toEqual([`${SANDBOX}-codex-0.174.0-0123456789ab`]);
+    expect(docker.calls.filter((c) => c[1] === 'rm')).toEqual([
+      ['image', 'rm', `${SANDBOX}-codex-0.173.0-0123456789ab`],
+      ['image', 'rm', `${SANDBOX}-codex-0.174.0-0123456789ab`],
+    ]);
+    // A container check Docker doesn't answer keeps the image.
+    const unknown = fakeDocker([
+      ['image ls', { stdout: `${SANDBOX}-codex-0.173.0-0123456789ab\n` }],
+      ['ps', { exitCode: 1, stderr: 'Cannot connect to the Docker daemon' }],
+    ]);
+    expect(
+      await removeSupersededAgentImages(SANDBOX, 'codex', 'x', unknown.run),
+    ).toEqual([]);
+    expect(unknown.calls.some((c) => c[1] === 'rm')).toBe(false);
+  });
+
+  it('keeps every image when the build fails, and fails nothing when Docker refuses the listing', async () => {
+    const store = imageStore();
+    await sandboxIn(store);
+    const v1 = await ensure({ run: store.run, agent: codexAt('0.173.0') });
+    await expect(
+      ensure({
+        agent: codexAt('0.174.0'),
+        run: async (args, opts) =>
+          args[0] === 'build'
+            ? { ...OK, exitCode: 1, stderr: 'npm error 404\n' }
+            : store.run(args, opts),
+      }),
+    ).rejects.toThrow(/npm error 404$/);
+    expect(refs(store)).toEqual([SANDBOX, v1]);
+
+    const refused = fakeDocker([
+      ['image ls', { exitCode: 1, stderr: 'permission denied' }],
+    ]);
+    expect(
+      await removeSupersededAgentImages(SANDBOX, 'codex', 'x', refused.run),
+    ).toEqual([]);
+    expect(refused.calls.some((c) => c[1] === 'rm')).toBe(false);
+  });
+
+  it("leaves an older sandbox version's images to removeOlderImages", async () => {
+    const store = imageStore();
+    await sandboxIn(store, '0.5.0');
+    const old = await ensure({
+      sandbox: 'agentpicks-sandbox:0.5.0',
+      run: store.run,
+      agent: codexAt('0.173.0'),
+    });
+    await sandboxIn(store, '0.6.0');
+    const v2 = await ensure({ run: store.run, agent: codexAt('0.174.0') });
+    expect(refs(store)).toEqual(['agentpicks-sandbox:0.5.0', old, SANDBOX, v2]);
+    expect(await removeOlderImages('0.6.0', store.run)).toEqual([
+      'agentpicks-sandbox:0.5.0',
+      old,
+    ]);
+    expect(refs(store)).toEqual([SANDBOX, v2]);
   });
 });
 

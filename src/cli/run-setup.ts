@@ -100,7 +100,7 @@ async function pickSetup(ctx: CliContext): Promise<string | null> {
   const files = readSetupFiles(root);
   if (files.length === 0) {
     ctx.err(
-      `${join(root, SETUPS_DIR)} has no job files. Run ${agentpicksInvocation(ctx.io.env)} init to write one, or try a built-in common job with ${agentpicksInvocation(ctx.io.env)} run --from <common job> --stack <stack>.`,
+      `${join(root, SETUPS_DIR)} has no job files. Run ${agentpicksInvocation(ctx.io.env)} init to write one, or try a built-in common job with ${agentpicksInvocation(ctx.io.env)} try <common job>.`,
     );
     return null;
   }

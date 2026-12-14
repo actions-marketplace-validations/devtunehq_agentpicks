@@ -1,6 +1,7 @@
 /**
- * ABOUTME: Bare `try` is the Quickstart run. `try --guided` lets a terminal user choose a common
- * job or a local file and review one local run before the runner starts its sandbox.
+ * ABOUTME: `try [<common job>]` is the Quickstart run, `run --from` of the common job named or error-tracking.
+ * `try --guided` lets a terminal user choose a common job or a local file and review one local run before the runner
+ * starts its sandbox.
  */
 import { CATEGORY_REQUESTS } from '../catalogue/categories';
 import { formatProblem, readSetupFiles, setupsRoot } from '../setup/files';

@@ -47,13 +47,9 @@ const RENAMED_FLAGS: Record<string, Record<string, [string, string]>> = {
 
 /**
  * Refuses a flag 0.16.0 renamed, before the command parses its arguments, with one line naming the flag that replaced
- * it and the value given. `agent-install` passes `echo: false`, since it never echoes arguments: it names the value.
+ * it and the value given, or what that flag takes when no value follows.
  */
-export function refuseRenamedFlag(
-  argv: string[],
-  command: string,
-  echo = true,
-): void {
+export function refuseRenamedFlag(argv: string[], command: string): void {
   const renamed = RENAMED_FLAGS[command] ?? {};
   const end = argv.indexOf('--');
   const flags = end === -1 ? argv : argv.slice(0, end);
@@ -65,7 +61,7 @@ export function refuseRenamedFlag(
     if (!replacement) continue;
     const [to, takes] = replacement;
     const value = inline ?? flags[index + 1];
-    const given = echo && value && !value.startsWith('-') ? value : takes;
+    const given = value && !value.startsWith('-') ? value : takes;
     throw new UsageError(
       `${flag} was renamed to ${to} in 0.16.0. Use ${to} ${given}.`,
     );

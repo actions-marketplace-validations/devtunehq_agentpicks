@@ -22,7 +22,7 @@ import { createCliContext } from './test-utils/cli-harness';
 const TAG = `agentpicks-sandbox:${RUNNER.version}`;
 const SAVED_LOGIN = `${FAKE_HOME}/.config/agentpicks/credentials.json`;
 const HOUR = 3_600_000;
-const NEXT = 'Next: agentpicks run --from error-tracking';
+const NEXT = 'Next: agentpicks try';
 const SANDBOX_LAYERS = ['sha256:almalinux', 'sha256:runtimes'];
 const RECIPE = sandboxImageContext(SHIPPED_DOCKERFILE, 'x86_64').recipe;
 const checkLines = (lines: string[]) =>
@@ -210,7 +210,7 @@ describe('agentpicks doctor', () => {
         machine === codex ? 'claude-code' : 'codex',
       );
     }
-    // Claude Code's version unread in doctor's time: run --from may still pick it, so Next: names the agent.
+    // Claude Code's version unread in doctor's time: try may still pick it, so Next: names the agent.
     const slowClaude = {
       ...doctorHost(),
       agentVersion: async (path: string) =>

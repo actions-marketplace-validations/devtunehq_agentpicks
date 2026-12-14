@@ -543,7 +543,15 @@ describe('agentpicks run', () => {
         '--setup was renamed to --job in 0.16.0. Use --job a1b2.',
       ],
       [
-        ['agent-install', '--setup', 'agentpicks/error-tracking.yaml'],
+        ['agent-install', '--setup', 'foo.yaml'],
+        '--setup was renamed to --job in 0.16.0. Use --job foo.yaml.',
+      ],
+      [
+        ['agent-install', '--setup=agentpicks/error-tracking.yaml'],
+        '--setup was renamed to --job in 0.16.0. Use --job agentpicks/error-tracking.yaml.',
+      ],
+      [
+        ['agent-install', '--setup'],
         '--setup was renamed to --job in 0.16.0. Use --job <file>.',
       ],
     ] as const) {

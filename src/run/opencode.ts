@@ -6,7 +6,7 @@
 import { SANDBOX_ROOT, script } from '../assets/script';
 import type { ModelProvider } from './agent-kind';
 
-export const OPENCODE_VERSION = '1.19.0';
+export const OPENCODE_VERSION = '1.19.6';
 const OPENCODE_HOME = `${SANDBOX_ROOT}/opencode-home`;
 const OPENCODE_TOKEN_ENV = 'AGENT_PICKS_MODEL_TOKEN';
 
@@ -92,7 +92,7 @@ ln -sf $S/opencode-tools/node_modules/.bin/opencode $S/node/bin/opencode
 mkdir -p $S/opencode-home/config/opencode
 cp $S/opencode-tools/package.json $S/opencode-tools/package-lock.json $S/opencode-home/config/opencode/
 ln -sfn $S/opencode-tools/node_modules $S/opencode-home/config/opencode/node_modules
-test "$(opencode --version)" = "1.19.0"
+test "$(opencode --version)" = "1.19.6"
 `;
 
 const RUN_OPENCODE_SH = script`  setsid -w bash $S/agent-session.sh $S/agent.sid timeout "$TIMEOUT" opencode run --dir "$APP" --format json --auto --model "$MODEL" "$PROMPT" > $OUT/transcript.jsonl 2> $OUT/agent.err

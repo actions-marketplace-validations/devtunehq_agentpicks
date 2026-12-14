@@ -5,10 +5,10 @@
  * in MUSE_CODE_AARCH64_LOCK.
  */
 export const MUSE_CODE_LOCK = {
-  version: '1.4.14-R7309.1',
-  url: 'https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.14-R7309.1&file=muse-x86-linux',
-  size: 414_927_192,
-  sha256: '0809aac7cb58d18f5022b6d05e02aa1974683c0ec430e5f04d25b60ed17de2da',
+  version: '1.4.28-R10562.1',
+  url: 'https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.28-R10562.1&file=muse-x86-linux',
+  size: 469_608_824,
+  sha256: '987080744b3928c3dd9b6ad1165632991b089c044609af7daec1efcd303d4202',
 } as const;
 
 /**
@@ -16,7 +16,7 @@ export const MUSE_CODE_LOCK = {
  * from MUSE_CODE_LOCK, which hosted runs fingerprint as written.
  */
 export const MUSE_CODE_AARCH64_LOCK = {
-  url: 'https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.14-R7309.1&file=muse-aarch64-linux',
-  size: 371_529_960,
-  sha256: '3dc39b8fa26f9963cc2038f2966c0932ed5a39f0f9efb39cc0266a261cbbcf76',
+  url: 'https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.4.28-R10562.1&file=muse-aarch64-linux',
+  size: 421_206_264,
+  sha256: '393b3b966506ea0d6576ac3e7dc0327873d1c1fb2845561033061a631b708246',
 } as const;

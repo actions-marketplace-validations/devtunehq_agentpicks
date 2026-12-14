@@ -93,7 +93,7 @@ import {
 } from './upload';
 import type { UploadReport } from './upload-command';
 
-function docker(ctx: CliContext) {
+export function docker(ctx: CliContext) {
   const real = new DockerSandboxProvider();
   return (
     ctx.docker ?? {
@@ -118,7 +118,7 @@ export async function runCommand(
   );
 }
 
-/** A parsed `run`, or `try`'s `run --from error-tracking` with `tried` set so its lines name `try`. */
+/** A parsed `run`, or `try`'s `run --from <common job>` with `tried` set so its lines name `try`. */
 export type RunOrTry = ReturnType<typeof parseRunCommand> & { tried?: true };
 
 export async function runOrTry(command: RunOrTry, ctx: CliContext) {
@@ -648,7 +648,8 @@ function keptLine(dir: string, env: CliContext['io']['env']): string {
 
 /**
  * `upload`'s bundles, each printed as it goes; with `report` (`upload --json`), each bundle's lines go to it instead.
- * On a terminal without `report`, a status line shows each bundle while it uploads, cleared before its outcome prints.
+ * On a terminal without `report`, a status line shows each bundle while it uploads, with its place in the batch when
+ * there are several, cleared before its outcome prints.
  */
 export async function uploadBundles(
   { dir: given, verbose }: ReturnType<typeof parseUploadArgs>,
@@ -663,7 +664,7 @@ export async function uploadBundles(
   let uploaded = 0;
   const status = report ? undefined : ctx.status;
   const progress = status && runProgress({ out: ctx.out, status });
-  for (const dir of dirs) {
+  for (const [index, dir] of dirs.entries()) {
     report?.start(dir);
     // One bundle that fails its checks is reported and skipped, so the rest of an --out directory still uploads.
     let bundle: BundleOnDisk;
@@ -698,8 +699,13 @@ export async function uploadBundles(
     }
     if (verbose) for (const line of describeBundle(bundle)) ctx.out(line);
     const local = verbose ? undefined : bundleSize(bundle);
+    // In a batch, the status line names the bundle's place among all the directory's bundles, as the closing count does.
+    const details = [
+      dirs.length > 1 && `${index + 1} of ${dirs.length}`,
+      local,
+    ].filter(Boolean);
     progress?.stage(
-      `Uploading run ${bundle.manifest.runId.slice(0, 8)}${local ? ` (${local})` : ''}`,
+      `Uploading run ${bundle.manifest.runId.slice(0, 8)}${details.length ? ` (${details.join(', ')})` : ''}`,
     );
     const cleared = progress
       ? {
