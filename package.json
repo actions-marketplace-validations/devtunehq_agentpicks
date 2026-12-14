@@ -1,6 +1,6 @@
 {
   "name": "@devtune/agentpicks",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "description": "Test coding agents such as Claude Code and Codex on your machine or in CI: read picks, run success checks and working calls, and upload runs to DevTune for Pick, Success and Stay rates",
   "license": "Apache-2.0",
   "keywords": [

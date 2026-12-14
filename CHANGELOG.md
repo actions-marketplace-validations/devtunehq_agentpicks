@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.18.0
+
+- In a terminal outside CI, `agentpicks try --guided` lets you choose a common
+  job or a local job file. Preview one `add` request, the agent, model and
+  credential source. Press Enter to cancel or type `y` to start the test.
+  Your provider may charge for the run. The bundle stays on your machine.
+- Bare `agentpicks try` still runs the error tracking job without prompting.
+  Omit `--guided` in CI and when using `--json`.
+- Sandboxes now install Codex 0.177.4. Claude Code stays at 2.1.346.
+  The GitHub Action uses the same versions with `install-agent: true`.
+
 ## 0.17.0
 
 - Sandboxes install Claude Code 2.1.346 and Codex 0.177.3 (were 2.1.295 and

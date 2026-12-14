@@ -1,20 +1,29 @@
 /**
- * ABOUTME: `agentpicks try`, driven through the CLI against a fake machine: it resolves and runs exactly what the
- * README Quickstart's `run --from error-tracking` does, with the same flags, comes first in --help, and refuses in
- * its own name what would make it run something else.
+ * ABOUTME: Bare `try` matches the README Quickstart. Guided try on a fake machine previews one
+ * local test and only starts it after confirmation.
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { parseRunCommand, parseTryArgs } from './args';
+import { CATEGORY_REQUESTS } from '../catalogue/categories';
+import { DEFAULT_OUT_DIR, parseRunCommand, parseTryArgs } from './args';
+import { TARGET } from './fake-devtune';
 import { fakeHost } from './fake-host';
-import { fakeRunMachine, normalisedRun } from './fake-run-machine';
+import { fakeRunMachine, KEY, normalisedRun } from './fake-run-machine';
 import { usage } from './help';
 import { main } from './main';
 import { quickTryPlan } from './quick-try';
+import { resultRow } from './results';
+import { findBundles, readBundle } from './upload';
 
 let cwd: string;
 beforeEach(() => {
@@ -113,5 +122,199 @@ describe('agentpicks try', () => {
     expect(required.events.join('\n')).toContain(
       'agentpicks try runs a common job on this machine and uploads nothing, and AGENTPICKS_REQUIRE_UPLOAD asks for an upload.',
     );
+  });
+});
+
+function guidedMachine(
+  answers: string[],
+  options?: Parameters<typeof fakeRunMachine>[1],
+) {
+  const machine = fakeRunMachine(cwd, options);
+  const { ctx } = machine;
+  ctx.interactive = true;
+  ctx.stdinIsTerminal = true;
+  const previews: string[] = [];
+  ctx.ask = async () => {
+    previews.push(machine.events.join('\n'));
+    return answers.shift() ?? '';
+  };
+  ctx.doctorHost = {
+    nodeVersion: '24.11.0',
+    hostname: 'devbox',
+    freeBytes: () => 50e9,
+    dockerDeadlineMs: 5000,
+    agentVersion: async (path) => ctx.io.version(path),
+    docker: async ([command]) => ({
+      exitCode: 0,
+      stdout:
+        command === 'info'
+          ? 'x86_64\t/docker\tLinux\tdevbox'
+          : command === 'context'
+            ? 'unix:///var/run/docker.sock'
+            : command === 'version'
+              ? '29.9.2'
+              : '',
+      stderr: '',
+    }),
+  };
+  const run = (...flags: string[]) => main(['try', '--guided', ...flags], ctx);
+  return { ...machine, previews, run };
+}
+
+const payments = String(
+  CATEGORY_REQUESTS.findIndex((job) => job.slug === 'payments') + 1,
+);
+const local = String(CATEGORY_REQUESTS.length + 1);
+const bundles = () => findBundles(join(cwd, DEFAULT_OUT_DIR));
+
+describe('agentpicks try --guided', () => {
+  it('confirms the selected common job and gives a working evidence command for its bundle without a DevTune login', async () => {
+    const m = guidedMachine([payments, 'yes']);
+    expect(await m.run()).toBe(0);
+    const rows = bundles().map(resultRow);
+    expect(rows).toMatchObject([
+      {
+        job: 'payments',
+        agent: 'claude-code',
+        model: 'default',
+        intent: 'add',
+      },
+    ]);
+    const [row] = rows;
+    expect(m.previews[1]).toContain('provider default');
+    expect(m.previews[1]).toContain('ANTHROPIC_API_KEY');
+    expect(m.events.join('\n')).not.toContain(KEY);
+    const evidence = m.events
+      .at(-1)
+      ?.match(/inspect [a-f0-9-]+ --diff --transcript/)?.[0];
+    expect(evidence).toContain(row!.runId);
+    expect(await main(evidence!.split(' '), m.ctx)).toBe(0);
+    expect(m.events.join('\n')).toContain('+Sentry.init()');
+  });
+
+  it('keeps one run of the local file on disk even when signed in, honouring its agent order, stack and request', async () => {
+    mkdirSync(join(cwd, 'agentpicks'));
+    writeFileSync(
+      join(cwd, 'agentpicks', 'monitor.yml'),
+      'from: error-tracking\nrequests:\n  add: Add error monitoring.\nstacks: [nextjs, express]\nagents: [codex, claude-code]\nruns: 3\n',
+    );
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('unexpected network call'));
+    const m = guidedMachine([local, 'y'], {
+      commands: { claude: '2.1.335', codex: '0.173.0' },
+      env: {
+        OPENAI_API_KEY: 'fake-key',
+        DEVTUNE_API_KEY: TARGET.apiKey,
+        DEVTUNE_PROJECT_ID: TARGET.projectId,
+      },
+    });
+    expect(await m.run()).toBe(0);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(m.previews[1]).toContain('Add error monitoring.');
+    expect(m.previews[1]).toContain('OPENAI_API_KEY');
+    expect(m.previews[1]).not.toContain('fake-key');
+    const dirs = bundles();
+    expect(dirs.map(resultRow)).toMatchObject([
+      { job: 'monitor', agent: 'codex', stack: 'nextjs' },
+    ]);
+    expect(readBundle(dirs[0]!).setup?.asked).toBeTruthy();
+  });
+
+  it('cancels before any sandbox work at the choice or after previewing the configured model', async () => {
+    const m = guidedMachine(['', payments, '', payments, 'no'], {
+      env: { ANTHROPIC_MODEL: 'sonnet' },
+    });
+    expect(await m.run()).toBe(0);
+    expect(await m.run()).toBe(0);
+    expect(await m.run()).toBe(0);
+    expect(m.previews[2]).toContain('sonnet');
+    expect(m.calls).toEqual([]);
+    expect(m.created()).toBe(0);
+    expect(existsSync(join(cwd, DEFAULT_OUT_DIR))).toBe(false);
+  });
+
+  it('stops at missing prerequisites and checks again on retry', async () => {
+    const m = guidedMachine([payments, payments, payments, 'yes'], {
+      env: { ANTHROPIC_API_KEY: '' },
+    });
+    m.ctx.doctorHost!.freeBytes = () => 0;
+    expect(await m.run()).toBe(1);
+    expect(m.events.join('\n')).toContain('ANTHROPIC_API_KEY');
+    m.ctx.io.env.ANTHROPIC_API_KEY = KEY;
+    expect(await m.run()).toBe(1);
+    expect(m.previews).toHaveLength(2);
+    expect(m.created()).toBe(0);
+    m.ctx.doctorHost!.freeBytes = () => 50e9;
+    expect(await m.run()).toBe(0);
+    expect(bundles()).toHaveLength(1);
+  });
+
+  it('refuses CI, pipes, mixed flags and required uploads before asking or executing', async () => {
+    for (const m of [
+      guidedMachine([], { env: { CI: '1' } }),
+      guidedMachine([], { env: { AGENTPICKS_REQUIRE_UPLOAD: '1' } }),
+    ]) {
+      expect(await m.run()).toBe(1);
+      expect(m.previews).toEqual([]);
+      expect(m.created()).toBe(0);
+    }
+    const m = guidedMachine([]);
+    expect(await m.run('--json')).toBe(1);
+    expect(await m.run('--runs', '2')).toBe(1);
+    m.ctx.interactive = false;
+    expect(await m.run()).toBe(1);
+    expect(m.previews).toEqual([]);
+    expect(m.created()).toBe(0);
+  });
+
+  it('never substitutes a different installed agent or suggests evidence for a run that failed to write', async () => {
+    mkdirSync(join(cwd, 'agentpicks'));
+    writeFileSync(
+      join(cwd, 'agentpicks', 'monitor.yaml'),
+      'from: error-tracking\nstacks: [express]\nagents: [codex]\n',
+    );
+    const m = guidedMachine([local, payments, 'yes'], {
+      env: { AGENTPICKS_REQUIRE_UPLOAD: '1' },
+      setupFails: true,
+    });
+    expect(await m.run('--no-upload')).toBe(1);
+    expect(m.previews).toHaveLength(1);
+    expect(m.created()).toBe(0);
+    expect(await m.run('--no-upload')).toBe(1);
+    expect(m.created()).toBe(1);
+    expect(m.events.join('\n')).not.toMatch(/inspect [a-f0-9-]+ --diff/);
+  });
+
+  it('leaves scripted try flags, JSON and exit codes intact without asking', async () => {
+    const m = guidedMachine([]);
+    const argv = [
+      'try',
+      '--json',
+      '--agent',
+      'claude-code',
+      '--model',
+      'sonnet',
+      '--out',
+      'runs',
+      '--runs',
+      '2',
+    ];
+    expect(await main(argv, m.ctx)).toBe(0);
+    const stdout = m.events.filter((line) => !line.startsWith('error: '));
+    expect(stdout.map((line) => JSON.parse(line))).toMatchObject([
+      {
+        out: join(cwd, 'runs'),
+        total: 2,
+        written: 2,
+        uploaded: null,
+        runs: [
+          { job: 'error-tracking', model: 'sonnet' },
+          { job: 'error-tracking', model: 'sonnet' },
+        ],
+      },
+    ]);
+    expect(await main([...argv, '--from', 'payments'], m.ctx)).toBe(1);
+    expect(m.previews).toEqual([]);
   });
 });

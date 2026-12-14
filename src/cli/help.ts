@@ -32,8 +32,14 @@ export const COMMAND_HELP: CommandHelp[] = [
     name: 'try',
     synopsis: `agentpicks try [--stack <stack> | --repo <path> [--ref <commit>]]
                [--runs <n>] [--concurrency <n>] [--agent claude-code|codex|opencode|pi|antigravity|muse-code] [--model <model>]
-               [--out <dir>] [--no-upload] [--verbose] [--json]`,
-    description: `Runs agentpicks run --from error-tracking, the README Quickstart's run, with the
+               [--out <dir>] [--no-upload] [--verbose] [--json]
+agentpicks try --guided [--no-upload]`,
+    description: `In a terminal outside CI, use --guided to choose a common job or a local job
+file. Review one add request, the agent, model and credential source. Your
+provider may charge for usage. Type y to run or press Enter to cancel.
+The bundle stays on this machine, even when signed in to DevTune.
+
+Without --guided, this runs agentpicks run --from error-tracking with the
 same defaults and every flag run --from takes except --from: DevTune's error tracking
 common job in a fresh sandbox, in express without --stack or --repo, with the first
 agent doctor marks ready without --agent or --model. It uploads nothing.
@@ -41,6 +47,7 @@ agentpicks run --help describes each flag; agentpicks run --from <common job> tr
 another common job.`,
     examples: [
       'agentpicks try',
+      'agentpicks try --guided',
       'agentpicks try --agent codex',
       'agentpicks try --json',
     ],
@@ -340,7 +347,7 @@ export function usage(env: HostIo['env']): string {
 ${SUMMARY}
 
 Set up and run
-  try            Try the error tracking common job
+  try            Try error tracking or choose a job with --guided
   doctor         Check Node.js, Docker and coding agents
   catalogue      List common jobs, tools and stacks
   init           Write a job file
@@ -425,7 +432,7 @@ export function intro(env: HostIo['env']): string {
   const invocation = agentpicksInvocation(env);
   return `${SUMMARY}
 
-  agentpicks try        Try the error tracking common job
+  agentpicks try        Try error tracking or choose a job with --guided
   agentpicks doctor     Check this machine has what a run needs
   agentpicks init       Write a job file for this repository
   agentpicks catalogue  List the common jobs, tools and stacks init takes by key

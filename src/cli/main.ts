@@ -10,7 +10,7 @@ import type { SandboxPlatform } from '../sandbox/platform';
 import type { SandboxProvider } from '../sandbox/provider';
 import { agentInstallCommand } from './agent-install';
 import { catalogueCommand } from './catalogue-command';
-import { doctorCommand } from './doctor';
+import { doctorCommand, type DoctorHost } from './doctor';
 import { helpFor, intro, RUNNER, usage } from './help';
 import { hostIo, type HostIo } from './host';
 import type { DockerBuild, DockerRun } from './image';
@@ -61,6 +61,8 @@ export interface CliContext {
   status?: StatusLine;
   /** Plays the DevTune mark once, for help and a login; unset where it shouldn't play (logo.ts says where). */
   logo?: () => Promise<void>;
+  /** Machine probes for doctor and guided try. */
+  doctorHost?: DoctorHost;
   /** Docker access; tests replace it. */
   docker?: {
     version(): Promise<string>;

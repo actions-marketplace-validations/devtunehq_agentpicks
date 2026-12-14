@@ -15,6 +15,10 @@ The full guide is [Run tests on your machine](https://docs.devtune.ai/agent-pick
 
 ## Quickstart
 
+To choose your first test in a terminal, run `npx @devtune/agentpicks@latest try --guided`. Pick a common job or a local job file. The guide checks Node.js, Docker and your coding agents, then previews one `add` request. Review the agent, model and key or sign-in it will use. Your provider may charge for usage. Type `y` to run or press Enter to cancel. No DevTune account is needed. If the run writes a bundle, follow the printed `results` and `inspect` commands to review it locally.
+
+To try error tracking without prompts, run these commands in order.
+
 ```sh
 npx @devtune/agentpicks doctor
 npx @devtune/agentpicks run --from error-tracking
@@ -71,7 +75,7 @@ The commands below are written as `agentpicks`, as `npm install -g @devtune/agen
 
 | Command | What it does | Docs |
 |---|---|---|
-| `try` | Try the error tracking common job | [Try a common job](https://docs.devtune.ai/agent-picks/cli-runs#try-a-common-job) |
+| `try` | Try error tracking or choose a job with `--guided` | [Choose a first test](https://docs.devtune.ai/agent-picks/cli-runs#choose-a-first-test) |
 | `doctor` | Check Node.js, Docker and coding agents | [Requirements](https://docs.devtune.ai/agent-picks/run-on-your-machine#requirements) |
 | `catalogue` | List common jobs, tools and stacks | [Write a job](https://docs.devtune.ai/agent-picks/cli-jobs#write-a-job) |
 | `init` | Write a job file | [Write a job](https://docs.devtune.ai/agent-picks/cli-jobs#write-a-job) |
@@ -119,7 +123,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: devtunehq/agentpicks@v0.17.0
+      - uses: devtunehq/agentpicks@v0.18.0
         with:
           job: agentpicks/error-tracking.yaml
           agent: claude-code
@@ -129,7 +133,7 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
 ```
 
-Pin a release tag: the action runs the `@devtune/agentpicks` version in its ref's `package.json`. `install-agent: true` installs `agent` (or, without `agent`, each agent the job file's `agents:` lists) at the version this release locks. Add `only: use` to the step (and any test keys under `env:`) to test your job file's Use your tool request and success check in CI; see [Test Success and Stay](https://docs.devtune.ai/agent-picks/github-action#test-success-and-stay). In another CI system, install the agent, set `DEVTUNE_API_KEY` and the agent's key, then run `npx --yes @devtune/agentpicks@0.17.0 run error-tracking --agent claude-code` with `AGENTPICKS_REQUIRE_UPLOAD=1`; see [Other CI systems](https://docs.devtune.ai/agent-picks/github-action#other-ci-systems). See [Run tests in GitHub Actions](https://docs.devtune.ai/agent-picks/github-action) for every input, the key's scopes and the agent's credentials.
+Pin a release tag: the action runs the `@devtune/agentpicks` version in its ref's `package.json`. `install-agent: true` installs `agent` (or, without `agent`, each agent the job file's `agents:` lists) at the version this release locks. Add `only: use` to the step (and any test keys under `env:`) to test your job file's Use your tool request and success check in CI; see [Test Success and Stay](https://docs.devtune.ai/agent-picks/github-action#test-success-and-stay). In another CI system, install the agent, set `DEVTUNE_API_KEY` and the agent's key, then run `npx --yes @devtune/agentpicks@0.18.0 run error-tracking --agent claude-code` with `AGENTPICKS_REQUIRE_UPLOAD=1`; see [Other CI systems](https://docs.devtune.ai/agent-picks/github-action#other-ci-systems). See [Run tests in GitHub Actions](https://docs.devtune.ai/agent-picks/github-action) for every input, the key's scopes and the agent's credentials.
 
 ## The bundle
 

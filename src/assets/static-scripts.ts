@@ -81,7 +81,7 @@ cat > package.json <<'JSON'
   "private": true,
   "dependencies": {
     "@anthropic-ai/claude-code": "2.1.346",
-    "@openai/codex": "0.177.3",
+    "@openai/codex": "0.177.4",
     "pnpm": "10.34.6"
   }
 }

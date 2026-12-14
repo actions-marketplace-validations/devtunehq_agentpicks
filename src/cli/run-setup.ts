@@ -3,7 +3,7 @@
  * signed in, or the one chosen from the terminal's list of the repository's setups; and `askLine`, which reads that
  * choice and init's typed answers from the terminal.
  */
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 
 import {
@@ -16,10 +16,16 @@ import {
 } from '../setup/files';
 import type { ResolvedSetup } from '../setup/resolve';
 import type { SetupFile } from '../setup/schema';
+import { setupPlan, type SetupRunFlags } from './args';
 import { NotLoggedInError, UploadError, UsageError } from './errors';
 import { agentpicksInvocation } from './invocation';
 import type { CliContext } from './main';
-import { devtuneRunSetup, heldTools, readSetups } from './setup-links';
+import {
+  devtuneRunSetup,
+  heldTools,
+  linkUploads,
+  readSetups,
+} from './setup-links';
 import { refusesRawMode } from './terminal-text';
 
 /**
@@ -66,6 +72,23 @@ export async function runnableSetup(
     return null;
   }
   return { ...file, setup: file.setup };
+}
+
+/** A job run records what it tested even when the bundle stays local. */
+export function planSetupRun(
+  file: Parameters<typeof setupPlan>[0],
+  flags: SetupRunFlags,
+  ctx: CliContext,
+) {
+  const plan = setupPlan(file, flags, ctx.cwd, ctx.io.env);
+  return linkUploads(
+    plan,
+    file.setup,
+    file.content,
+    relative(ctx.cwd, file.path) || file.path,
+    ctx,
+    file.content && file.path,
+  );
 }
 
 /**
@@ -116,4 +139,14 @@ export async function askLine(
   } finally {
     rl.close();
   }
+}
+
+export async function confirmGuidedRun(ctx: CliContext): Promise<boolean> {
+  ctx.out(
+    'No upload for this run. Your agent provider may charge for usage or count it against your plan.',
+  );
+  const answer = await (ctx.ask ?? askLine)('Run this test? [y/N] ');
+  if (/^y(es)?$/i.test(answer.trim())) return true;
+  ctx.out('Cancelled. No test started.');
+  return false;
 }
