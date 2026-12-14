@@ -30,17 +30,27 @@ export interface CommandHelp {
 export const COMMAND_HELP: CommandHelp[] = [
   {
     name: 'try',
-    synopsis: `agentpicks try [--stack <stack> | --repo <path> [--ref <commit>]]
+    synopsis: `agentpicks try [<common job>] [--stack <stack> | --repo <path> [--ref <commit>]]
                [--runs <n>] [--concurrency <n>] [--agent claude-code|codex|opencode|pi|antigravity|muse-code] [--model <model>]
-               [--out <dir>] [--no-upload] [--verbose] [--json]`,
-    description: `Runs agentpicks run --from error-tracking, the README Quickstart's run, with the
-same defaults and every flag run --from takes except --from: DevTune's error tracking
-common job in a fresh sandbox, in express without --stack or --repo, with the first
-agent doctor marks ready without --agent or --model. It uploads nothing.
-agentpicks run --help describes each flag; agentpicks run --from <common job> tries
-another common job.`,
+               [--out <dir>] [--verbose] [--json]
+agentpicks try --guided`,
+    description: `In a terminal outside CI, use --guided to choose a common job or a local job
+file. Review one add request, the agent, model and credential source. Your
+provider may charge for usage. Type y to run or press Enter to cancel.
+The bundle stays on this machine, even when signed in to DevTune.
+
+Without --guided, try <common job> runs agentpicks run --from <common job> with the
+same defaults and every flag run --from takes except --from; with no common job, it
+runs error-tracking. The common job runs in a fresh sandbox, in express (or its first
+stack where express isn't one) without --stack or --repo, with the first agent doctor
+marks ready without --agent or --model. It uploads nothing. agentpicks catalogue
+lists the common jobs; agentpicks run --help describes each flag.
+With AGENTPICKS_REQUIRE_UPLOAD set, try refuses unless you pass --no-upload or set
+AGENTPICKS_NO_UPLOAD, with or without --guided.`,
     examples: [
       'agentpicks try',
+      'agentpicks try payments',
+      'agentpicks try --guided',
       'agentpicks try --agent codex',
       'agentpicks try --json',
     ],
@@ -97,7 +107,7 @@ the stacks a job line can run in, or with <common job>, its tool keys and stacks
                [--out <dir>] [--no-upload] [--only use [--no-check]] [--verbose] [--json]
 agentpicks run --from <common job> [--stack <stack> | --repo <path> [--ref <commit>]]
                [--runs <n>] [--concurrency <n>] [--agent claude-code|codex|opencode|pi|antigravity|muse-code] [--model <model>]
-               [--out <dir>] [--no-upload] [--verbose] [--json]`,
+               [--out <dir>] [--verbose] [--json]`,
     description: `Runs the coding agent installed here in a fresh sandbox per run, writes
 one bundle per completed run to --out (default ./agentpicks-runs), and uploads it
 to your DevTune project when signed in. Signed out, with --no-upload, or with
@@ -113,10 +123,11 @@ file linked to DevTune (it has an id) uploads under its DevTune job. An unlinked
 file from: a common job, whose job line, requests and tools are the common job's,
 uploads as that common job; any other is your own and uploads once agentpicks push
 links it. --from tries a built-in common job on this machine and uploads nothing,
-signed in or out, and refuses when AGENTPICKS_REQUIRE_UPLOAD is set. To keep its runs
-under a DevTune job, write a job file with init --from, push it and run it. Without
---stack or --repo, --from runs in express; without --agent or --model, it runs
-the first agent doctor marks ready.
+signed in or out, and refuses when AGENTPICKS_REQUIRE_UPLOAD is set unless you pass
+--no-upload or set AGENTPICKS_NO_UPLOAD. agentpicks try <common job> runs the same.
+To keep its runs under a DevTune job, write a job file with init --from, push it and
+run it. Without --stack or --repo, --from runs in express; without --agent or
+--model, it runs the first agent doctor marks ready.
 --only use asks a job file's use request, early stop off, and runs its success
 check before and after the agent; --no-check skips it. --verbose prints each step of
 the agent's transcript as it works, and Docker's output as an image builds (only the
@@ -217,6 +228,21 @@ object.`,
 available. Use a full run id or its first characters. Omit the id to open the
 run with the most recently saved link. Pass --dir for bundles outside ./agentpicks-runs.`,
     examples: ['agentpicks open', 'agentpicks open 2830ec6c --dir ./ci-runs'],
+  },
+  {
+    name: 'compare-sdk',
+    synopsis:
+      'agentpicks compare-sdk --package <name> --baseline <dir> --check <file.mjs> [--release <dir>] [--candidate <file.tgz>] [--json]',
+    description: `Compare a baseline with another release, a local candidate or both.
+Each release directory holds package-lock.json and sdk.tgz. The candidate
+must use the baseline version. The check exports a default function that
+receives the imported SDK and returns true or false. See the README for
+pinning instructions. Exit 0 for all passed, 1 for a failed check or usage
+error, 2 for Unmeasured and 130 for cancellation.`,
+    examples: [
+      'agentpicks compare-sdk --package my-sdk --baseline base --release next --check check.mjs --json',
+      'agentpicks compare-sdk --package my-sdk --baseline base --candidate candidate.tgz --check check.mjs',
+    ],
   },
   {
     name: 'results',
@@ -340,7 +366,7 @@ export function usage(env: HostIo['env']): string {
 ${SUMMARY}
 
 Set up and run
-  try            Try the error tracking common job
+  try            Try a common job (default error-tracking) or choose with --guided
   doctor         Check Node.js, Docker and coding agents
   catalogue      List common jobs, tools and stacks
   init           Write a job file
@@ -349,6 +375,7 @@ Set up and run
   schema         Print the job file JSON Schema
   agent-install  Print how to install an agent at its locked version
   run            Run a job, or try a common job
+  compare-sdk    Run one integration check against npm releases or a candidate
 
 Read and upload runs
   results        Compare runs
@@ -425,7 +452,7 @@ export function intro(env: HostIo['env']): string {
   const invocation = agentpicksInvocation(env);
   return `${SUMMARY}
 
-  agentpicks try        Try the error tracking common job
+  agentpicks try        Try a common job (default error-tracking) or choose with --guided
   agentpicks doctor     Check this machine has what a run needs
   agentpicks init       Write a job file for this repository
   agentpicks catalogue  List the common jobs, tools and stacks init takes by key

@@ -7,7 +7,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { relative, resolve } from 'node:path';
+import { resolve } from 'node:path';
 
 import { shellArg } from '../assets/script';
 import {
@@ -24,7 +24,6 @@ import {
   DEFAULT_OUT_DIR,
   parseRunCommand,
   parseUploadArgs,
-  setupPlan,
   type RunPlan,
 } from './args';
 import { CUSTOM_SETUP_CATEGORY_PREFIX } from './bundle';
@@ -80,10 +79,10 @@ import { runPool, uploadQueue, type QueuedUpload } from './run-pool';
 import { runProgress, type RunProgress } from './run-progress';
 import { runRenderer } from './run-render';
 import { runReport, type RunReport } from './run-report';
-import { runnableSetup } from './run-setup';
+import { confirmGuidedRun, planSetupRun, runnableSetup } from './run-setup';
 import { ensureSandboxImage } from './sandbox-image';
 import { egressIpUrl, selfRun, testKeyLines } from './self-run';
-import { linkedBundle, linkUploads, pushArg } from './setup-links';
+import { linkedBundle, pushArg } from './setup-links';
 import { inCi, jsonText } from './terminal-text';
 import {
   findBundles,
@@ -94,7 +93,7 @@ import {
 } from './upload';
 import type { UploadReport } from './upload-command';
 
-function docker(ctx: CliContext) {
+export function docker(ctx: CliContext) {
   const real = new DockerSandboxProvider();
   return (
     ctx.docker ?? {
@@ -119,7 +118,7 @@ export async function runCommand(
   );
 }
 
-/** A parsed `run`, or `try`'s `run --from error-tracking` with `tried` set so its lines name `try`. */
+/** A parsed `run`, or `try`'s `run --from <common job>` with `tried` set so its lines name `try`. */
 export type RunOrTry = ReturnType<typeof parseRunCommand> & { tried?: true };
 
 export async function runOrTry(command: RunOrTry, ctx: CliContext) {
@@ -184,27 +183,15 @@ async function runParsed(
   }
   const file = await runnableSetup(command.setup, ctx);
   if (file === null) return 1;
-  const shown = relative(ctx.cwd, file.path) || file.path;
-  const plan = setupPlan(file, command.flags, ctx.cwd, ctx.io.env);
-  return runPlan(
-    await linkUploads(
-      plan,
-      file.setup,
-      file.content,
-      shown,
-      ctx,
-      file.content && file.path,
-    ),
-    ctx,
-    { verbose, signedOut, report },
-  );
+  const plan = await planSetupRun(file, command.flags, ctx);
+  return runPlan(plan, ctx, { verbose, signedOut, report });
 }
 
 /**
  * How a `--from` run's template keeps its runs under a DevTune setup: a setup file from it, saved to DevTune, which
  * `run <job>` then uploads under; first a sign-in, where no DevTune login is set up.
  */
-function templateSetupStep(
+export function templateSetupStep(
   template: string,
   env: CliContext['io']['env'],
   signedIn: boolean,
@@ -219,12 +206,11 @@ function templateSetupStep(
 /**
  * Runs each test with each agent, `runs` times, uploading each bundle unless the plan says not to.
  * `kept`, given, is the line that says where the bundles stay in place of the default; `chose`, the line after the
- * tests that says which stack and agent a `--from` run chose for flags left out. `verbose` prints each step of the agent's transcript as the agent works,
- * and Docker's output as the sandbox image builds; in CI, the bundle's transcript after each run. `signedOut` says the plan
- * keeps its bundles here because there is no DevTune login, which the run says before it starts. `report`, for --json,
- * hears when the runs start and of each bundle written and uploaded.
+ * tests that says which stack and agent a `--from` run chose. Guided try confirms the plan before starting.
+ * `verbose` streams the transcript and image build output, or prints the saved transcript in CI.
+ * `signedOut` explains why bundles stay local. `report` tracks runs, writes and uploads for --json.
  */
-async function runPlan(
+export async function runPlan(
   plan: RunPlan,
   ctx: CliContext,
   {
@@ -232,12 +218,14 @@ async function runPlan(
     chose,
     verbose,
     signedOut = false,
+    guided = false,
     report,
   }: {
     kept?: string;
     chose?: string | null;
     verbose: boolean;
     signedOut?: boolean;
+    guided?: boolean;
     report?: RunReport;
   },
 ): Promise<number> {
@@ -285,8 +273,12 @@ async function runPlan(
   report?.start(outDir, total, Boolean(target));
   ctx.out(`agentpicks ${RUNNER.version}, Docker ${dockerVersion}`);
   for (const { agent } of agentPlans) {
+    const model =
+      guided && agent.model === 'default'
+        ? 'provider default'
+        : `${agent.model} (from ${agent.modelSource})`;
     ctx.out(
-      `Agent: ${agent.name} ${agent.version} at ${agent.path}${agent.sandboxVersion === agent.version ? '' : `; the sandbox runs the pinned ${agent.sandboxVersion}`}, model ${agent.model} (from ${agent.modelSource})`,
+      `Agent: ${agent.name} ${agent.version} at ${agent.path}${agent.sandboxVersion === agent.version ? '' : `; the sandbox runs the pinned ${agent.sandboxVersion}`}, model ${model}`,
     );
     const warning = flagshipWarning(agent, plan.tests.length * runs, {
       several: agentPlans.length > 1,
@@ -336,10 +328,12 @@ async function runPlan(
         ? kept
         : signedOut
           ? `Not signed in to DevTune: bundles stay on this machine. Run ${agentpicksInvocation(ctx.io.env)} login, then ${pushFirst}${agentpicksInvocation(ctx.io.env)} upload ${shellArg(plan.out)} to upload them later.`
-          : `Bundles stay on this machine. Run ${agentpicksInvocation(ctx.io.env)} upload ${shellArg(plan.out)} to upload them later.`,
+          : `Bundles stay on this machine. Run ${pushFirst}${agentpicksInvocation(ctx.io.env)} upload ${shellArg(plan.out)} to upload them later.`,
   );
   ctx.out(runRequirements());
   if (atOnce > 1 && !pending) ctx.out(runsAtOnceMemory());
+
+  if (guided && !(await confirmGuidedRun(ctx))) return 0;
 
   // Session labels let an interrupt find containers and networks outside the tracked runs.
   const session = randomUUID();
@@ -603,7 +597,8 @@ async function runPlan(
   // One at a time, the runs already went one after another.
   if (rateLimited && atOnce > 1)
     ctx.out('Some runs hit a rate limit. Run again with --concurrency 1.');
-  if (lastBundle) ctx.out(nextStepLine(plan.out, lastBundle, ctx.io.env));
+  if (lastBundle)
+    ctx.out(nextStepLine(plan.out, lastBundle, ctx.io.env, guided));
   return written === total && (!target || uploaded === written) ? 0 : 1;
 }
 
@@ -653,7 +648,8 @@ function keptLine(dir: string, env: CliContext['io']['env']): string {
 
 /**
  * `upload`'s bundles, each printed as it goes; with `report` (`upload --json`), each bundle's lines go to it instead.
- * On a terminal without `report`, a status line shows each bundle while it uploads, cleared before its outcome prints.
+ * On a terminal without `report`, a status line shows each bundle while it uploads, with its place in the batch when
+ * there are several, cleared before its outcome prints.
  */
 export async function uploadBundles(
   { dir: given, verbose }: ReturnType<typeof parseUploadArgs>,
@@ -668,7 +664,7 @@ export async function uploadBundles(
   let uploaded = 0;
   const status = report ? undefined : ctx.status;
   const progress = status && runProgress({ out: ctx.out, status });
-  for (const dir of dirs) {
+  for (const [index, dir] of dirs.entries()) {
     report?.start(dir);
     // One bundle that fails its checks is reported and skipped, so the rest of an --out directory still uploads.
     let bundle: BundleOnDisk;
@@ -703,8 +699,13 @@ export async function uploadBundles(
     }
     if (verbose) for (const line of describeBundle(bundle)) ctx.out(line);
     const local = verbose ? undefined : bundleSize(bundle);
+    // In a batch, the status line names the bundle's place among all the directory's bundles, as the closing count does.
+    const details = [
+      dirs.length > 1 && `${index + 1} of ${dirs.length}`,
+      local,
+    ].filter(Boolean);
     progress?.stage(
-      `Uploading run ${bundle.manifest.runId.slice(0, 8)}${local ? ` (${local})` : ''}`,
+      `Uploading run ${bundle.manifest.runId.slice(0, 8)}${details.length ? ` (${details.join(', ')})` : ''}`,
     );
     const cleared = progress
       ? {

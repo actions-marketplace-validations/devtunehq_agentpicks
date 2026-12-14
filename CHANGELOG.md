@@ -1,5 +1,67 @@
 # Changelog
 
+## 0.19.0
+
+- `agentpicks compare-sdk` checks one integration task against a baseline
+  npm release and another release, a local candidate archive or both, each in
+  a fresh Docker sandbox. It needs no coding agent, provider key or DevTune
+  sign-in, and uploads nothing. Exit 0 means every check passed, 1 a failed
+  check or a usage error, and 2 that a row is Unmeasured. The README's Compare SDKs section
+  covers pinning the releases.
+- Sandboxes now install OpenCode 1.19.6, Pi 1.10.0, Antigravity CLI 1.5.30 and
+  Muse Code 1.4.28-R10562.1 (were 1.19.0, 1.2.0, 1.5.21 and 1.4.14-R7309.1).
+  Claude Code stays at 2.1.346 and Codex at 0.177.4. The GitHub Action's
+  install table names the same versions.
+- Test keys a run adds outside the sandbox are now also scrubbed from the
+  status line of a response before it reaches the sandbox, as they already
+  were from the rest of the response.
+- The sandbox image no longer holds Claude Code and Codex. It keeps pnpm
+  alone from the agent tools' lock, and each agent's cached image installs
+  the agent at the version it runs, as it already did. On linux/amd64
+  the first run downloads about 0.41 GB for the sandbox image (was 0.74 GB),
+  which unpacks to 1.0 GB (was 1.8 GB). Every local run's environment
+  fingerprint changes with it: the image digest in its bundle's
+  `manifest.json`, and its `deps.txt`, which no longer lists the two agent
+  CLIs.
+- Building an agent's cached image removes that agent's other cached images
+  for the same version of `agentpicks`, except one a container still uses.
+  A run whose agent image another `agentpicks` removed builds it again.
+- `agentpicks try` takes an optional common job, `try payments`, and runs
+  what `run --from payments` runs, with the same defaults and flags. With
+  none it runs `error-tracking`, as before. An unknown common job gets
+  `run --from`'s refusal. `doctor`'s `Next:` line now suggests
+  `agentpicks try` in place of `run --from error-tracking`, with the same
+  rules for `--agent` and `--no-upload`. The README and docs Quickstart lead
+  with `try`; `run --from` stays.
+- `try --from <common job>` says to name the common job after `try`, and a
+  second argument to `try` is refused as unexpected.
+- `--help` and `agentpicks` on its own describe `try` as "Try a common job
+  (default error-tracking) or choose with --guided".
+- `run` with no job files in `agentpicks/` suggests
+  `agentpicks try <common job>` in place of
+  `run --from <common job> --stack <stack>`.
+- `try`, `try --guided` and `run --from` no longer list `--no-upload` in
+  their usage lines, and their help says when it is needed: with
+  `AGENTPICKS_REQUIRE_UPLOAD` set, unless `AGENTPICKS_NO_UPLOAD` is set.
+  The flag works as before.
+- On a terminal, `upload` of several bundles names each bundle's place in the
+  batch on its status line, such as
+  `Uploading run a014e484 (2 of 3, 152.3 KB, 21 files) (0:01)`. One bundle,
+  piped output and `--json` are unchanged.
+- `agent-install --setup foo.yaml` says `Use --job foo.yaml.`, naming the file
+  it was given, as `push --setup` names the id.
+
+## 0.18.0
+
+- In a terminal outside CI, `agentpicks try --guided` lets you choose a common
+  job or a local job file. Preview one `add` request, the agent, model and
+  credential source. Press Enter to cancel or type `y` to start the test.
+  Your provider may charge for the run. The bundle stays on your machine.
+- Bare `agentpicks try` still runs the error tracking job without prompting.
+  Omit `--guided` in CI and when using `--json`.
+- Sandboxes now install Codex 0.177.4. Claude Code stays at 2.1.346.
+  The GitHub Action uses the same versions with `install-agent: true`.
+
 ## 0.17.0
 
 - Sandboxes install Claude Code 2.1.346 and Codex 0.177.3 (were 2.1.295 and

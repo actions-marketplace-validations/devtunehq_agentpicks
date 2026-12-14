@@ -1,8 +1,9 @@
 /**
  * ABOUTME: Covers the published sandbox image's build context: its stages run setup.sh's install with no agent, once
- * each and in order, plus a checksum-pinned mitmproxy for the context's own architecture, each in a layer of its own
- * under errexit; it ships the files the single-step build left; a changed setup.sh stops the split rather than cutting
- * it wrong; and its recipe hash is stable and moves with any file.
+ * each and in order, from the agent tools' lock cut to pnpm, then remove the agent CLIs' links left pointing at
+ * nothing, plus a checksum-pinned mitmproxy for the context's own architecture, each in a layer of its own under
+ * errexit; it ships the files a single-step build of that install leaves; a changed setup.sh or tools lock stops the
+ * build rather than cutting it wrong; and its recipe hash is stable and moves with any file.
  */
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -12,11 +13,15 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { forArchitecture } from '../assets/architecture';
-import { buildSandboxAssets } from '../assets/sandbox-assets';
+import { lockedStarter } from '../assets/locked-starter';
 import { agentImageInstallScript, SETUP_SH } from '../assets/static-scripts';
-import { CATEGORY_EARLY_STOP } from '../catalogue/early-stop.generated';
-import { findEnvironment } from '../catalogue/environments';
 import {
+  type LockedEntry,
+  packEntries,
+  parsePackedEntries,
+} from '../locks/locked-files';
+import {
+  imageToolsLock,
   installStages,
   MITMPROXY_VERSION,
   recipeHash,
@@ -24,6 +29,7 @@ import {
   SANDBOX_IMAGE_STAGES,
   sandboxImageContext,
   STAGE_PRELUDE,
+  UNLINK_MISSING_TOOLS,
   writeSandboxImageContext,
 } from './context';
 
@@ -71,7 +77,7 @@ RUN ["bash", "-lc", "bash /tmp/agentpicks-image/tools.sh && rm -rf /tmp/agentpic
   );
 
   it.each(ARCHITECTURES)(
-    "%s: the stages run setup.sh's trust store and install steps with no agent once each, in order, and the image keeps the install script and tools lock the single-step build left",
+    "%s: the stages run setup.sh's trust store and install steps with no agent once each, in order, from the agent tools' lock cut to pnpm, and the image keeps the install script and tools lock a single-step build leaves",
     (architecture) => {
       const context = sandboxImageContext(BASE, architecture);
       const install = forArchitecture(
@@ -86,23 +92,24 @@ RUN ["bash", "-lc", "bash /tmp/agentpicks-image/tools.sh && rm -rf /tmp/agentpic
         expect(text.startsWith(prelude)).toBe(true);
         return text.slice(prelude.length);
       };
+      // setup.sh's install unedited, the tools stage then removing the agent CLIs' links its cut lock leaves pointing
+      // at nothing.
+      expect(body('tools').endsWith(UNLINK_MISSING_TOOLS)).toBe(true);
       expect(
-        body('trust') + body('node') + body('python') + body('tools'),
+        body('trust') +
+          body('node') +
+          body('python') +
+          body('tools').slice(0, -UNLINK_MISSING_TOOLS.length),
       ).toBe(install);
       const mitmproxy = body('mitmproxy');
       expect(mitmproxy).toMatch(
         /^fetch "https:\/\/downloads\.mitmproxy\.org\//,
       );
       expect(file(context, `root${SANDBOX_IMAGE_INSTALL_SH}`)).toBe(
-        install + mitmproxy,
+        install + mitmproxy + UNLINK_MISSING_TOOLS,
       );
       expect(file(context, 'root/opt/agent-picks/agent-tools.tsv')).toBe(
-        buildSandboxAssets(
-          findEnvironment('nextjs')!,
-          { earlyStop: CATEGORY_EARLY_STOP['error-tracking']! },
-          'claude_code',
-          { architecture, selfRun: true },
-        ).find((a) => a.path.endsWith('/agent-tools.tsv'))!.content,
+        packEntries(imageToolsLock()),
       );
       expect(context.files.map((f) => f.path)).toEqual([
         'Dockerfile',
@@ -159,6 +166,96 @@ RUN ["bash", "-lc", "bash /tmp/agentpicks-image/tools.sh && rm -rf /tmp/agentpic
       expect(() => installStages(changed)).toThrow(
         "the sandbox image's install script",
       );
+  });
+
+  it("cuts the agent tools' lock to pnpm, pinned as the lock pins it, and refuses a lock it can't cut", () => {
+    const json = (entries: LockedEntry[], path: string): unknown => {
+      const entry = entries.find((e) => e.path === path);
+      return entry?.kind === 'file' && 'text' in entry
+        ? JSON.parse(entry.text)
+        : null;
+    };
+    const full = lockedStarter('agent-tools').files;
+    const fullLock = json(full, 'package-lock.json') as {
+      packages: Record<string, { dependencies?: Record<string, string> }>;
+    };
+    const pnpm = (
+      json(full, 'package.json') as { dependencies: Record<string, string> }
+    ).dependencies.pnpm!;
+    const cut = parsePackedEntries(packEntries(imageToolsLock()));
+    expect(cut.map((e) => e.path)).toEqual(full.map((e) => e.path));
+    expect(json(cut, 'package.json')).toEqual({
+      ...(json(full, 'package.json') as object),
+      dependencies: { pnpm },
+    });
+    expect(json(cut, 'package-lock.json')).toEqual({
+      ...fullLock,
+      packages: {
+        '': { ...fullLock.packages[''], dependencies: { pnpm } },
+        'node_modules/pnpm': fullLock.packages['node_modules/pnpm'],
+      },
+    });
+
+    const withLock = (edit: (lock: typeof fullLock) => unknown) =>
+      full.map((e) =>
+        e.path === 'package-lock.json'
+          ? { ...e, text: JSON.stringify(edit(fullLock)) }
+          : e,
+      );
+    expect(() =>
+      imageToolsLock(
+        withLock((lock) => ({
+          ...lock,
+          packages: {
+            ...lock.packages,
+            'node_modules/pnpm': {
+              ...lock.packages['node_modules/pnpm'],
+              dependencies: { 'left-pad': '1.3.0' },
+            },
+          },
+        })),
+      ),
+    ).toThrow('gives pnpm dependencies');
+    expect(() =>
+      imageToolsLock(
+        withLock((lock) => ({
+          ...lock,
+          packages: { '': lock.packages[''] },
+        })),
+      ),
+    ).toThrow("doesn't lock pnpm");
+    expect(() =>
+      imageToolsLock(
+        full.map((e) =>
+          e.path === 'package.json'
+            ? { ...e, text: JSON.stringify({ dependencies: {} }) }
+            : e,
+        ),
+      ),
+    ).toThrow('names no pnpm');
+  });
+
+  it("removes only the links in Node's bin directory that point at nothing", () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agentpicks-unlink-'));
+    try {
+      const run = spawnSync(
+        'bash',
+        [
+          '-c',
+          `set -euo pipefail
+S=${dir}
+mkdir -p $S/node/bin $S/tools/node_modules/.bin
+touch $S/node/bin/node $S/tools/node_modules/.bin/pnpm
+for b in pnpm claude codex; do ln -sf $S/tools/node_modules/.bin/$b $S/node/bin/$b; done
+${UNLINK_MISSING_TOOLS}ls $S/node/bin`,
+        ],
+        { encoding: 'utf8' },
+      );
+      expect(run.status).toBe(0);
+      expect(run.stdout.split('\n').filter(Boolean)).toEqual(['node', 'pnpm']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('pins mitmproxy for each architecture, at the version setup.sh downloads, with no CA', () => {

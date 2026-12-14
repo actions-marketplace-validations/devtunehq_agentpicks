@@ -122,9 +122,10 @@ export function agentInstall(
 /** `agentpicks agent-install <agent>`, or `agentpicks agent-install --job <file>`. */
 export function agentInstallCommand(argv: string[], ctx: CliContext): number {
   if (argv[0] === '--job') return setupInstalls(argv.slice(1), ctx);
-  refuseRenamedFlag(argv, 'agent-install', false);
+  refuseRenamedFlag(argv, 'agent-install');
   const [name, ...extra] = argv;
-  // Arguments are never echoed beyond the agent's name: a key pasted after the command would be printed.
+  // Beyond a renamed flag's value, refused above, and the agent's name, arguments are never echoed: a key pasted after
+  // the command would be printed.
   if (!name || name.startsWith('-') || extra.length > 0)
     throw new UsageError(
       `${agentpicksInvocation(ctx.io.env)} agent-install takes one agent: ${agentpicksInvocation(ctx.io.env)} agent-install claude-code.`,

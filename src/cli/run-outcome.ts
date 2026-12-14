@@ -92,9 +92,12 @@ export function nextStepLine(
   out: string,
   lastBundleDir: string,
   env: HostIo['env'] = process.env,
+  guided = false,
 ): string {
   const dir = out === DEFAULT_OUT_DIR ? '' : ` ${shellArg(out)}`;
   const invocation = agentpicksInvocation(env);
+  if (guided)
+    return `Run ${invocation} results${dir} to see the pick and token usage. Run ${invocation} inspect ${basename(lastBundleDir)}${dir} --diff --transcript to review the recorded changes and agent messages.`;
   return `Run ${invocation} results${dir} to compare runs, or ${invocation} inspect ${basename(lastBundleDir).slice(0, 8)}${dir} to inspect the last run.`;
 }
 

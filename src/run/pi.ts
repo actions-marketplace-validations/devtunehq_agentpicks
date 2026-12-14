@@ -20,7 +20,7 @@ cat > package.json <<'JSON'
   "name": "agent-picks-pi-tools",
   "private": true,
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "1.2.0"
+    "@earendil-works/pi-coding-agent": "1.10.0"
   }
 }
 JSON

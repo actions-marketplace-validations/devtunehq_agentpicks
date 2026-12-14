@@ -414,20 +414,30 @@ describe('agentpicks open & upload CLI', () => {
     ).toBe(1);
   });
 
-  it('shows each bundle on a terminal status line while it uploads, around the lines piped upload prints, and none with --json', async () => {
+  it('shows each bundle on a terminal status line while it uploads, with its place in a batch, around the lines piped upload prints, and none with --json', async () => {
     const root = tmp.path('progress');
-    const upload = async (terminal: boolean, flags: string[] = []) => {
+    // Sorted between RUN_ID and SECOND_RUN, as upload takes a directory's bundles in name order.
+    const MIDDLE_RUN = 'a7c3e2d1-5d1c-4b8e-9a43-3c1f0e6b7a21';
+    const upload = async (
+      runs: string[],
+      terminal: boolean,
+      flags: string[] = [],
+    ) => {
       rmSync(root, { recursive: true, force: true });
-      await writeTestBundle(root);
-      await writeTestBundle(root, SECOND_RUN);
+      for (const runId of runs) await writeTestBundle(root, runId);
+      // Every bundle but SECOND_RUN uploads; DevTune refuses SECOND_RUN as already held.
       stubFetch({
-        [`POST ${UPLOADS}`]: [
-          created(RUN_ID, NAMES, {}),
-          refused(409, 'run_exists', 'DevTune already holds this run.'),
-        ],
-        [`POST ${UPLOADS}/${RUN_ID}/complete`]: [
-          completedWithPage(RUN_ID, PAGE),
-        ],
+        [`POST ${UPLOADS}`]: runs.map((runId) =>
+          runId === SECOND_RUN
+            ? refused(409, 'run_exists', 'DevTune already holds this run.')
+            : created(runId, NAMES, {}),
+        ),
+        ...Object.fromEntries(
+          runs.map((runId) => [
+            `POST ${UPLOADS}/${runId}/complete`,
+            [completedWithPage(runId, PAGE.replace(RUN_ID, runId))],
+          ]),
+        ),
       });
       const events: string[] = [];
       const { ctx } = cli(DEV_ENV);
@@ -444,33 +454,63 @@ describe('agentpicks open & upload CLI', () => {
       });
       return { code, events };
     };
-    const piped = await upload(false);
-    const terminal = await upload(true);
+    const CLEAR = '\r\x1b[2K';
+    const uploading = (runId: string, details: string) => [
+      `status: ${CLEAR}  Uploading run ${runId.slice(0, 8)} (${details}) (0:00)`,
+      `status: ${CLEAR}`,
+    ];
+    const uploaded = (runId: string, size: string) => [
+      `out:   Uploaded run ${runId.slice(0, 8)} (${size}) to DevTune; analysis pending.`,
+      `out:   View in DevTune: ${PAGE.replace(RUN_ID, runId)}`,
+    ];
+
+    const batch = [RUN_ID, MIDDLE_RUN, SECOND_RUN];
+    const piped = await upload(batch, false);
+    expect(piped.code).toBe(1);
+    const size = piped.events[0]!.match(/\((.*)\) to DevTune/)![1]!;
+    // Piped output is byte for byte what it was before the status line named a bundle's place.
+    expect(piped.events).toEqual([
+      ...uploaded(RUN_ID, size),
+      ...uploaded(MIDDLE_RUN, size),
+      'err: DevTune already holds this run.',
+      expect.stringMatching(/^err: Bundle kept in .+ to upload it later\.$/),
+      'out: 2 of 3 bundles uploaded to DevTune.',
+    ]);
+    const terminal = await upload(batch, true);
     expect(terminal.code).toBe(piped.code);
-    expect(terminal.code).toBe(1);
     expect(terminal.events.filter((e) => !e.startsWith('status: '))).toEqual(
       piped.events,
     );
-    const CLEAR = '\r\x1b[2K';
-    const size = (runId: string) =>
-      piped.events
-        .find((e) => e.includes(`Uploaded run ${runId.slice(0, 8)} (`))
-        ?.match(/\((.*)\) to DevTune/)?.[1];
     expect(terminal.events).toEqual([
-      `status: ${CLEAR}  Uploading run ${RUN_ID.slice(0, 8)} (${size(RUN_ID)}) (0:00)`,
-      `status: ${CLEAR}`,
+      ...uploading(RUN_ID, `1 of 3, ${size}`),
       ...piped.events.slice(0, 2),
-      expect.stringMatching(
-        new RegExp(
-          `^status: \\r\\x1b\\[2K  Uploading run ${SECOND_RUN.slice(0, 8)} \\(.+\\) \\(0:00\\)$`,
-        ),
-      ),
-      `status: ${CLEAR}`,
-      ...piped.events.slice(2),
+      ...uploading(MIDDLE_RUN, `2 of 3, ${size}`),
+      ...piped.events.slice(2, 4),
+      ...uploading(SECOND_RUN, `3 of 3, ${size}`),
+      ...piped.events.slice(4),
     ]);
+    // --verbose prints no size, so the status line names the place alone.
+    expect(
+      (await upload(batch, true, ['--verbose'])).events.filter((e) =>
+        e.includes('Uploading run'),
+      ),
+    ).toEqual([
+      uploading(RUN_ID, '1 of 3')[0],
+      uploading(MIDDLE_RUN, '2 of 3')[0],
+      uploading(SECOND_RUN, '3 of 3')[0],
+    ]);
+
+    // One bundle names no place in a batch.
+    const single = await upload([RUN_ID], false);
+    expect(single).toEqual({ code: 0, events: uploaded(RUN_ID, size) });
+    expect(await upload([RUN_ID], true)).toEqual({
+      code: 0,
+      events: [...uploading(RUN_ID, size), ...single.events],
+    });
+
     // --json prints its one object and no status line, on a terminal or not.
-    const json = await upload(false, ['--json']);
-    expect(await upload(true, ['--json'])).toEqual(json);
+    const json = await upload(batch, false, ['--json']);
+    expect(await upload(batch, true, ['--json'])).toEqual(json);
     expect(json.events).toHaveLength(1);
   });
 });

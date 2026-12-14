@@ -173,9 +173,12 @@ export class DockerSandboxProvider implements SandboxProvider {
       name,
     ]);
     if (created.exitCode !== 0) {
-      throw new Error(
-        `creating a sandbox network failed: ${firstLine(created.stderr)}${ADDRESS_POOLS_EXHAUSTED.test(created.stderr) ? `. ${FREE_ADDRESS_POOL}` : ''}`,
-      );
+      const message = `creating a sandbox network failed: ${firstLine(created.stderr)}`;
+      if (ADDRESS_POOLS_EXHAUSTED.test(created.stderr))
+        throw new DockerAddressPoolError(
+          `${message}. ${DockerAddressPoolError.remedy}`,
+        );
+      throw new Error(message);
     }
     const network = created.stdout.trim();
     // `sleep` is PID 1, so it is the timer: the kernel delivers a signal from inside the
@@ -619,8 +622,10 @@ function isNoSuchContainer(stderr: string): boolean {
 const ADDRESS_POOLS_EXHAUSTED =
   /all predefined address pools have been fully subnetted|could not find an available, non-overlapping IPv4 address pool/i;
 /** Removing networks one by one, since a prune would remove other unused networks the user may want. */
-const FREE_ADDRESS_POOL =
-  'List Docker networks with docker network ls, remove ones you no longer use with docker network rm <name>, then retry.';
+export class DockerAddressPoolError extends Error {
+  static readonly remedy =
+    'List Docker networks with docker network ls, remove ones you no longer use with docker network rm <name>, then retry.';
+}
 
 function firstLine(text: string): string {
   return text.trim().split('\n')[0] ?? '';

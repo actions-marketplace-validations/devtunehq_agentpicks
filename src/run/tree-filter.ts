@@ -54,6 +54,8 @@ export interface UntrustedTree {
   bytes: number;
   /** The most entries that pass. */
   entries: number;
+  /** Inspect an npm archive in full, including dist, refusing links and vendored modules. */
+  packageFile?: (path: string, bytes: Buffer, mode: number) => void;
 }
 
 /** The caps a hosted copy reads the agent's tree under, well past a source tree without its dependencies. */
@@ -330,6 +332,8 @@ export class TreeFilter extends Transform {
         if (this.left === 0) this.entryEnd();
       }
     }
+    if (this.untrusted?.packageFile && chunk.subarray(at).some((byte) => byte))
+      throw new UnreadableTree('trailing data');
   }
 
   private header(block: Buffer): void {
@@ -397,13 +401,29 @@ export class TreeFilter extends Transform {
     this.pendingPath = null;
     this.pendingSize = null;
     this.pendingLink = null;
-    this.forward = !this.excluded(path);
+    const inspect = this.untrusted?.packageFile;
+    this.forward = !!inspect || !this.excluded(path);
     if (this.forward && this.untrusted)
       this.admit(path, type, size, link, block, this.untrusted);
     else if (this.forward)
       for (const part of [...extensions, block]) this.push(part);
     this.captured = null;
     this.onData = null;
+    if (inspect) {
+      if (
+        path.includes('\\') ||
+        path.split('/').includes('node_modules') ||
+        path.split('/').at(-1) === 'binding.gyp'
+      )
+        throw new UnreadableTree('unsupported package path');
+      if (type === '5') return;
+      if (type !== '0' && type !== '\0')
+        throw new UnreadableTree('package link');
+      this.captured = [];
+      this.onData = (data) =>
+        inspect(path, data.subarray(0, size), count(block, 100, 8));
+      return;
+    }
     if (path === '.venv' && type === '5') this.venv = true;
     const dir = DIST_INFO_DIR.exec(path);
     if (dir && type === '5' && !this.packages.has(dir[1]!))

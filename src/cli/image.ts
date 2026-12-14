@@ -4,7 +4,8 @@
  * images are removed once this version's sandbox image is in place. A build whose tag doesn't land in this machine's
  * Docker (a remote builder such as Depot kept it) is refused. Each agent's image is the sandbox image with one agent
  * CLI at one version installed, built in a step of its own before the agent's first run and reused by every later
- * run. `cleanupDocker` removes every labelled container, its network, expired orphan networks and labelled images,
+ * run; building it removes the agent's other images on the same sandbox image tag that no container uses.
+ * `cleanupDocker` removes every labelled container, its network, expired orphan networks and labelled images,
  * then the build cache the sandbox and agent images' builds left. Also states what a run needs from Docker, from the
  * provider's limits.
  */
@@ -42,6 +43,10 @@ import {
 } from '../sandbox/docker';
 import type { SandboxPlatform } from '../sandbox/platform';
 import { SandboxSetupError, type SandboxProvider } from '../sandbox/provider';
+import {
+  AGENT_IMAGE_LABEL_VALUE,
+  removeSupersededAgentImages,
+} from './agent-image-removal';
 import type { HostAgent } from './discover';
 import { hostIo, type HostIo } from './host';
 import { agentpicksInvocation } from './invocation';
@@ -129,8 +134,7 @@ export function runRequirements(): string {
  */
 const AGENT_IMAGE_RUN = `bash ${AGENT_IMAGE_INSTALL_SH} && rm -rf ~/.npm`;
 
-/** The label value that marks an agent's image among the labelled images. */
-export const AGENT_IMAGE_LABEL_VALUE = 'agent';
+export { AGENT_IMAGE_LABEL_VALUE } from './agent-image-removal';
 
 /**
  * The tag of an agent's image: the sandbox tag, the agent and its version, then the first 12 hex digits of
@@ -150,14 +154,18 @@ export function agentImageTag(
  * `provider`. Called with a run's `stage`, it gives that run's provider: the first creation of any run ensures the
  * image (`ensureAgentImage`), showing the install on that run's stage, so the image is built just before the agent's
  * first run, and at most once. A run that starts while another run's build is going, or before it starts, shows
- * `Waiting for <agent>'s image` from the build's start until the image is ready. Each creation then starts its run's `Starting the sandbox` stage, or `Starting the check sandbox` for a success check's own sandbox. A failed build
+ * `Waiting for <agent>'s image` from the build's start until the image is ready. Each creation checks the image is
+ * still there, and when another agentpicks has removed it since, ensures it again, shared by the runs that find it
+ * gone, without removing the agent's other images, so two agentpicks on two versions of one agent don't take turns
+ * removing each other's. Each creation then starts its run's `Starting
+ * the sandbox` stage, or `Starting the check sandbox` for a success check's own sandbox. A failed build
  * fails that creation at `job` (`SandboxSetupError`), as a failed install did, and every later one with the same
  * error without building again, leaving other agents' runs alone. Aborting `signal` stops a build in progress.
  */
 export function agentImageProvider({
   provider,
   ...image
-}: Omit<Parameters<typeof ensureAgentImage>[0], 'stage'> & {
+}: Omit<Parameters<typeof ensureAgentImage>[0], 'stage' | 'removeOthers'> & {
   provider: (image: string) => SandboxProvider;
 }): (stage: RunProgress['stage']) => SandboxProvider {
   const waitingLabel = agentStages.waiting(image.agent.name);
@@ -169,24 +177,42 @@ export function agentImageProvider({
   return (stage) => ({
     name: 'docker',
     create: async (options) => {
-      if (built && !ready) {
+      const wait = () => {
         if (building) stage(waitingLabel);
         else waiting.add(stage);
-      }
-      const tag = await (built ??= ensureAgentImage({
-        ...image,
-        stage: (label, options) => {
-          building = true;
-          stage(label, options);
-          for (const each of waiting) each(waitingLabel);
+      };
+      // Looks the image up, building it on this run's stage when it is missing.
+      const ensure = (removeOthers: boolean) => {
+        building = false;
+        ready = false;
+        return ensureAgentImage({
+          ...image,
+          removeOthers,
+          stage: (label, options) => {
+            building = true;
+            stage(label, options);
+            for (const each of waiting) each(waitingLabel);
+            waiting.clear();
+          },
+        }).finally(() => {
+          ready = true;
           waiting.clear();
-        },
-      }).finally(() => {
-        ready = true;
-        waiting.clear();
-      }));
+        });
+      };
+      if (built && !ready) wait();
+      const found = (built ??= ensure(true));
+      let tag = await found;
       // A built image skips ensureAgentImage's own check: once the run is interrupted, no sandbox starts.
       image.signal?.throwIfAborted();
+      // Another agentpicks that built another version of the agent may have removed this image since it was built or
+      // found (`removeSupersededAgentImages`): it is looked up again, and built again, once, for the runs that find it
+      // gone.
+      if (!(await imageFor(tag, image.platform, image.run ?? docker))) {
+        if (built === found) built = ensure(false);
+        else if (!ready) wait();
+        tag = await built;
+        image.signal?.throwIfAborted();
+      }
       // Once, after any install, so a run that builds the image shows the install, then the sandbox starting.
       stage(options.check ? STARTING_CHECK_SANDBOX : STARTING_SANDBOX);
       return provider(tag).create(options);
@@ -206,7 +232,9 @@ export function agentImageProvider({
  * The build is stopped at the setup deadline, or when `signal` aborts, and its build files are removed either way;
  * once `signal` has aborted, nothing more is built.
  * Runs start containers from the image and never mount it, so no run can change what a later run starts from. A
- * failed build whose tag another agentpicks built meanwhile (two runs started at once) reuses that image.
+ * failed build whose tag another agentpicks built meanwhile (two runs started at once) reuses that image. Once a build
+ * leaves the tag in place, with `removeOthers`, the agent's other cached images on `sandbox` are removed
+ * (`removeSupersededAgentImages`).
  */
 export async function ensureAgentImage({
   sandbox,
@@ -218,6 +246,7 @@ export async function ensureAgentImage({
   build = dockerBuild,
   signal,
   verbose = false,
+  removeOthers = true,
 }: {
   sandbox: string;
   agent: Pick<HostAgent, 'kind' | 'name' | 'sandboxVersion'>;
@@ -234,6 +263,8 @@ export async function ensureAgentImage({
   signal?: AbortSignal;
   /** Streams Docker's output to stderr, as the sandbox image build does with --verbose. */
   verbose?: boolean;
+  /** Removes the agent's other images on `sandbox` once this one is built (`removeSupersededAgentImages`). */
+  removeOthers?: boolean;
 }): Promise<string> {
   // An interrupted invocation's later runs start nothing.
   signal?.throwIfAborted();
@@ -294,7 +325,12 @@ export async function ensureAgentImage({
           output: r.stdout + r.stderr,
         }));
     signal?.throwIfAborted();
-    if (await imageFor(tag, platform, run)) return tag;
+    if (await imageFor(tag, platform, run)) {
+      // Only once this image is in place, so a failed build leaves the agent's older images.
+      if (removeOthers)
+        await removeSupersededAgentImages(sandbox, agent.kind, tag, run);
+      return tag;
+    }
     // An interrupt during that inspect is the interrupt, not a failed install.
     signal?.throwIfAborted();
     const installing = `Installing ${agent.name} ${agent.sandboxVersion} into the image ${tag}`;
@@ -393,7 +429,8 @@ export function remoteBuilderMessage(
  * Removes every labelled image another runner version built: its sandbox image, builds of it left untagged, and
  * agents' images on it, which carry its version label from the sandbox image. Every image of `version` stays, even
  * a build no tag names any more (one for another platform, or another agentpicks' build of the same tag) and the
- * agents' images on it, since another agentpicks may be about to start a run from one; `cleanupDocker` removes those.
+ * agents' images on it, since another agentpicks may be about to start a run from one; `cleanupDocker` removes those,
+ * and a build of an agent's image removes that agent's others (`removeSupersededAgentImages`).
  */
 export async function removeOlderImages(
   version: string,

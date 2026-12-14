@@ -133,8 +133,8 @@ def scrub_with(data, pairs):
  * connects only to that host on 443, refusing one that resolves to a private address unless the config allows it,
  * with the upstream certificate checked against that name; pins the Host header to it; asks for an unencoded
  * response; in the agent and check phases swaps each key's placeholder for the key in the header the key names;
- * scrubs every key from response headers, bodies, trailers and WebSocket messages; never follows a redirect (a proxy
- * passes the 3xx back). It refuses what it couldn't scrub: a body it can't decode (`response_undecodable`), and a
+ * scrubs every key from response reason phrases, headers, bodies, trailers and WebSocket messages; never follows a
+ * redirect (a proxy passes the 3xx back). It refuses what it couldn't scrub: a body it can't decode (`response_undecodable`), and a
  * protocol switch other than WebSocket (`upgrade_refused`), asked for or answered, which mitmproxy would pass on as raw
  * bytes. Each call is appended to the calls file: phase, method, host, path without its query, status or
  * `relayError`, whether a key went in. After `MAX_CALLS` lines it writes one overflow line and records no more. A
@@ -318,6 +318,8 @@ class Relay:
             body = flow.response.raw_content
             if body and scrub(body) != body:
                 flow.response.content = scrub(body)
+            # The reason phrase as bytes, the type the header fields above are scrubbed in.
+            flow.response.data.reason = scrub(flow.response.data.reason)
         if not meta or meta.get("skip") or flow.error:
             return
         meta["recorded"] = True

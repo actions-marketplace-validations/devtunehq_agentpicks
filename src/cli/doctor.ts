@@ -26,7 +26,6 @@ import {
   type SandboxPlatform,
 } from '../sandbox/platform';
 import { modelFix, planAgent, type AgentPlan } from './agent-plan';
-import { QUICKSTART_JOB } from './args';
 import { PROVIDER_API_KEYS, resolveCredentials } from './credentials';
 import {
   devtuneConfigured,
@@ -147,23 +146,28 @@ function realHost(ctx: CliContext): DoctorHost {
   };
 }
 
-export async function doctorCommand(
-  argv: string[],
+/** Machine checks shared by doctor and guided try. Only doctor needs to check the DevTune login. */
+export async function localDoctorChecks(
   ctx: CliContext,
-  host: DoctorHost = realHost(ctx),
-): Promise<number> {
-  const json = parseDoctorArgs(argv, ctx.io.env);
-  const invocation = agentpicksInvocation(ctx.io.env);
+  host = ctx.doctorHost ?? realHost(ctx),
+) {
   const [docker, agents] = await Promise.all([
     dockerChecks(host, ctx),
     agentChecks(ctx, host),
   ]);
-  const checks = [
-    nodeCheck(host.nodeVersion, invocation),
-    ...docker,
-    ...agents.checks,
-    devtuneCheck(ctx),
-  ];
+  const node = nodeCheck(host.nodeVersion, agentpicksInvocation(ctx.io.env));
+  return { checks: [node, ...docker, ...agents.checks], agents };
+}
+
+export async function doctorCommand(
+  argv: string[],
+  ctx: CliContext,
+  host?: DoctorHost,
+): Promise<number> {
+  const json = parseDoctorArgs(argv, ctx.io.env);
+  const invocation = agentpicksInvocation(ctx.io.env);
+  const { checks, agents } = await localDoctorChecks(ctx, host);
+  checks.push(devtuneCheck(ctx));
   const ok = checks.every((c) => c.status !== 'fail');
   if (json)
     ctx.out(
@@ -190,16 +194,17 @@ export async function doctorCommand(
         ctx.out(`      ${line.status.padEnd(6)}${line.text}`);
     }
     // Not after a failure, and not on a disk doctor couldn't measure: run measures it and refuses one without room.
-    // The README Quickstart's run, which runs in express (quick-try.ts's defaultStack), naming --agent only where
-    // `run --from` would pick another. A --from run uploads nothing, and refuses under AGENTPICKS_REQUIRE_UPLOAD
-    // without --no-upload (run-command.ts).
+    // The README Quickstart's `try`, which runs error-tracking in express (quick-try.ts's defaultStack), naming --agent
+    // only where `try` would pick another. `try` uploads nothing, and refuses under AGENTPICKS_REQUIRE_UPLOAD without
+    // --no-upload (run-command.ts).
     const diskOk = checks.some(
       (c) => c.check === 'docker-disk' && c.status === 'ok',
     );
-    if (ok && diskOk && agents.firstReady) {
+    const [firstReady] = agents.readyAgents;
+    if (ok && diskOk && firstReady) {
       ctx.out('');
       ctx.out(
-        `Next: ${invocation} run --from ${QUICKSTART_JOB}${agents.firstReadyIsDefault ? '' : ` --agent ${agents.firstReady}`}${ctx.io.env.AGENTPICKS_REQUIRE_UPLOAD ? ' --no-upload' : ''}`,
+        `Next: ${invocation} try${agents.firstReadyIsDefault ? '' : ` --agent ${firstReady}`}${ctx.io.env.AGENTPICKS_REQUIRE_UPLOAD ? ' --no-upload' : ''}`,
       );
     }
   }
@@ -420,8 +425,8 @@ function diskCheck(
  * Each supported agent on PATH, ready when `run` would accept its version, model and sign-in, by
  * the same checks `run` makes before its first container. The `--version` probes run at once with a
  * short timeout. One not ready is a warning while another is ready, and a failure when none is.
- * `firstReady` is the `--agent` name of the first one ready, in this order, or null when none is;
- * `firstReadyIsDefault`, whether `run --from` without --agent picks it too (firstReadyAgent): no agent before it had a
+ * `readyAgents` lists the ready agents by their `--agent` names in this order.
+ * `firstReadyIsDefault`, whether `try` without --agent picks it too (firstReadyAgent): no agent before it had a
  * version doctor couldn't read in time.
  */
 async function agentChecks(
@@ -429,7 +434,7 @@ async function agentChecks(
   host: DoctorHost,
 ): Promise<{
   checks: DoctorCheck[];
-  firstReady: string | null;
+  readyAgents: string[];
   firstReadyIsDefault: boolean;
 }> {
   const onPath = SELF_RUN_AGENTS.flatMap((agent) => {
@@ -446,7 +451,7 @@ async function agentChecks(
           fix: `Install one of: ${SELF_RUN_AGENTS.map((a) => a.name).join(', ')}.`,
         },
       ],
-      firstReady: null,
+      readyAgents: [],
       firstReadyIsDefault: false,
     };
   const versions = new Map(
@@ -490,7 +495,9 @@ async function agentChecks(
     };
   });
   const ready = found.findIndex((f) => f.refusal === null);
-  const firstReady = found[ready]?.definition.aliases[0] ?? null;
+  const readyAgents = found.flatMap((f) =>
+    f.refusal === null ? [f.definition.aliases[0]!] : [],
+  );
   const firstReadyIsDefault = found
     .slice(0, ready)
     .every((f) => f.version !== null);
@@ -534,7 +541,7 @@ async function agentChecks(
         };
       return {
         check: 'agent',
-        status: firstReady ? 'warn' : 'fail',
+        status: readyAgents.length ? 'warn' : 'fail',
         summary: `${named}: ${version ? 'not ready to run' : "version couldn't be read"}`,
         fix: refusal,
         details,
@@ -543,7 +550,7 @@ async function agentChecks(
       };
     },
   );
-  return { checks, firstReady, firstReadyIsDefault };
+  return { checks, readyAgents, firstReadyIsDefault };
 }
 
 /**

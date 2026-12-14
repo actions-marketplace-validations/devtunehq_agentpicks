@@ -1,13 +1,15 @@
 /**
  * ABOUTME: The build context of the published sandbox image, one per architecture: the shipped Dockerfile's base, then
- * the runtimes install (setup.sh's trust-store edits, Node, Python, a checksum-pinned mitmproxy binary and the
- * agent-tools lock) as one layer per stage, ordered from least to most often changed, with no agent's own install and
- * no mitmproxy CA. Its recipe hash is the sha256 of the context, which the release labels the image with and a local
- * build of the same recipe can compute.
+ * the runtimes install (setup.sh's trust-store edits, Node, Python, a checksum-pinned mitmproxy binary and pnpm from
+ * the agent-tools lock) as one layer per stage, ordered from least to most often changed, with no agent CLI and no
+ * mitmproxy CA: each agent's own image installs its CLI. Its recipe hash is the sha256 of the context, which the
+ * release labels the image with and a local build of the same recipe can compute.
  */
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+
+import { z } from 'zod';
 
 import {
   forArchitecture,
@@ -16,11 +18,12 @@ import {
 import { lockedStarter } from '../assets/locked-starter';
 import { SANDBOX_ROOT } from '../assets/script';
 import { agentImageInstallScript, SETUP_SH } from '../assets/static-scripts';
-import { packEntries } from '../locks/locked-files';
+import { type LockedEntry, packEntries } from '../locks/locked-files';
 
 /**
- * The whole runtimes install as one script: setup.sh's install steps with no agent, then the mitmproxy step. The
- * stages run it in slices; the image keeps it at this path, as the single-step build left it.
+ * The whole runtimes install as one script: setup.sh's install steps with no agent, then the mitmproxy step, then the
+ * removal of the agent CLIs' links (`UNLINK_MISSING_TOOLS`). The stages run it in slices; the image keeps it at this
+ * path, as a single-step build of it leaves it.
  */
 export const SANDBOX_IMAGE_INSTALL_SH = `${SANDBOX_ROOT}/install-runtimes.sh`;
 
@@ -47,14 +50,18 @@ export const SANDBOX_IMAGE_STAGES = [
 export type SandboxImageStage = (typeof SANDBOX_IMAGE_STAGES)[number];
 
 /**
- * A stage's `RUN` command, which also removes its script, and for the agent tools npm's cache. BuildKit describes the
+ * A stage's `RUN` command, which also removes its script, and for the tools stage npm's cache. BuildKit describes the
  * stage's cache record by it, and no other build runs it.
  */
 export function sandboxImageStageRun(stage: SandboxImageStage): string {
   return `bash ${STAGE_DIR}/${stage}.sh && rm -rf ${STAGE_DIR}${stage === 'tools' ? ' ~/.npm' : ''}`;
 }
 
-/** The agent tools' lock and the whole install script, as the context holds them. */
+/**
+ * The image's tools lock (`imageToolsLock`) and the whole install script, as the context holds them. The lock keeps the
+ * agent tools' file name, so the tools stage's `COPY` reads as it did when the image held the agents, and `cleanup`
+ * finds the build cache of either.
+ */
 const TOOLS_LOCK = `root${SANDBOX_ROOT}/agent-tools.tsv`;
 const INSTALL = `root${SANDBOX_IMAGE_INSTALL_SH}`;
 
@@ -63,9 +70,9 @@ export type SandboxImageStep = { copy: string } | { run: string };
 
 /**
  * The steps the stages add to the base Dockerfile, in build order: each stage's script copied in, then run, with the
- * agent tools' lock and the whole install script copied in before the tools stage. Each is its own build cache record,
- * built on the one before it, so together they are the build cache a local build of this recipe leaves beyond the
- * base Dockerfile's.
+ * tools lock and the whole install script copied in before the tools stage. Each is its own build cache record, built
+ * on the one before it, so together they are the build cache a local build of this recipe leaves beyond the base
+ * Dockerfile's.
  */
 export const SANDBOX_IMAGE_STEPS: readonly SandboxImageStep[] =
   SANDBOX_IMAGE_STAGES.flatMap((stage) => [
@@ -163,12 +170,104 @@ export function installStages(install: string): Record<
   };
 }
 
+/** The one package of the agent tools' lock the sandbox image installs: `--repo` installs and success checks run it. */
+const IMAGE_TOOL = 'pnpm';
+
+/** The fields of the agent tools' package.json and package-lock.json that `imageToolsLock` reads; the rest stay. */
+const toolsPackageJson = z.looseObject({
+  dependencies: z.record(z.string(), z.string()),
+});
+const toolsPackageLock = z.looseObject({
+  packages: z.record(
+    z.string(),
+    z.looseObject({
+      dependencies: z.record(z.string(), z.string()).optional(),
+      optionalDependencies: z.record(z.string(), z.string()).optional(),
+      peerDependencies: z.record(z.string(), z.string()).optional(),
+    }),
+  ),
+});
+
+/** `entry`'s JSON with `edit` applied, written as npm writes it. */
+function editJson<T>(
+  entry: LockedEntry,
+  schema: z.ZodType<T>,
+  edit: (parsed: T) => unknown,
+): LockedEntry {
+  if (entry.kind !== 'file' || !('text' in entry))
+    throw new Error(`the agent tools' ${entry.path} isn't a text file`);
+  return {
+    ...entry,
+    text: `${JSON.stringify(edit(schema.parse(JSON.parse(entry.text))), null, 2)}\n`,
+  };
+}
+
+/**
+ * The agent tools' committed lock (`files`, the `agent-tools` starter's) cut to pnpm (`IMAGE_TOOL`): its package.json
+ * and package-lock.json name only pnpm, at the version and integrity the lock pins, so `npm ci` still installs it
+ * without resolving a version and installs no agent CLI. Throws when the lock names no pnpm, or gives pnpm dependencies
+ * of its own, which the cut would leave out.
+ */
+export function imageToolsLock(
+  files: LockedEntry[] = lockedStarter('agent-tools').files,
+): LockedEntry[] {
+  const lockKey = `node_modules/${IMAGE_TOOL}`;
+  return files.map((entry) => {
+    if (entry.path === 'package.json')
+      return editJson(entry, toolsPackageJson, (pkg) => {
+        const version = pkg.dependencies[IMAGE_TOOL];
+        if (!version)
+          throw new Error(
+            `the agent tools' package.json names no ${IMAGE_TOOL}`,
+          );
+        return { ...pkg, dependencies: { [IMAGE_TOOL]: version } };
+      });
+    if (entry.path === 'package-lock.json')
+      return editJson(entry, toolsPackageLock, (lock) => {
+        const root = lock.packages[''];
+        const version = root?.dependencies?.[IMAGE_TOOL];
+        const tool = lock.packages[lockKey];
+        if (!root || !version || !tool)
+          throw new Error(
+            `the agent tools' package-lock.json doesn't lock ${IMAGE_TOOL}`,
+          );
+        if (
+          tool.dependencies ||
+          tool.optionalDependencies ||
+          tool.peerDependencies
+        )
+          throw new Error(
+            `the agent tools' package-lock.json gives ${IMAGE_TOOL} dependencies, which the sandbox image's lock leaves out`,
+          );
+        return {
+          ...lock,
+          packages: {
+            '': { ...root, dependencies: { [IMAGE_TOOL]: version } },
+            [lockKey]: tool,
+          },
+        };
+      });
+    return entry;
+  });
+}
+
+/**
+ * Run after setup.sh's tools install, which links each agent CLI's command onto PATH whether or not its lock installed
+ * it: removes the links in Node's bin directory that point at nothing, so with `imageToolsLock` no command names an
+ * agent CLI the image doesn't hold.
+ */
+export const UNLINK_MISSING_TOOLS = `# The tools lock holds only pnpm, so the agent CLIs' links point at nothing: remove them.
+for f in $S/node/bin/*; do [ -e "$f" ] || rm -f "$f"; done
+`;
+
 /**
  * The context for `architecture`, from the base Dockerfile shipped in the package (`docker/Dockerfile`). Its install is
  * setup.sh's own install steps as an agent image runs them (`agentImageInstallScript`), with no agent, then the
  * mitmproxy step, run as `SANDBOX_IMAGE_STAGES`: each stage's script is copied in and run in its own layer, mitmproxy
- * before the agent tools, whose lock is copied in just before them with the whole install script, so the image holds
- * the files the single-step build left.
+ * before the tools, whose lock is copied in just before them with the whole install script, so the image holds the
+ * files a single-step build of the same install leaves. The lock is the agent tools' cut to pnpm (`imageToolsLock`),
+ * and the links setup.sh's tools install makes to the agent CLIs it then doesn't install are removed after it
+ * (`UNLINK_MISSING_TOOLS`).
  */
 export function sandboxImageContext(
   baseDockerfile: string,
@@ -178,8 +277,8 @@ export function sandboxImageContext(
     agentImageInstallScript(SETUP_SH),
     architecture,
   );
-  const mitmproxy = mitmproxyStep(architecture);
   const cut = installStages(runtimes);
+  const mitmproxy = mitmproxyStep(architecture);
   const later = (body: string, fetch: boolean) =>
     `${STAGE_PRELUDE}${fetch ? cut.fetch : ''}${body}`;
   const stages: Record<SandboxImageStage, string> = {
@@ -187,7 +286,7 @@ export function sandboxImageContext(
     node: later(cut.node, false),
     python: later(cut.python, true),
     mitmproxy: later(mitmproxy, true),
-    tools: later(cut.tools, true),
+    tools: later(cut.tools + UNLINK_MISSING_TOOLS, true),
   };
   const steps = SANDBOX_IMAGE_STEPS.map((step) =>
     'copy' in step ? `COPY ${step.copy}` : `RUN ["bash", "-lc", "${step.run}"]`,
@@ -197,11 +296,8 @@ export function sandboxImageContext(
       path: 'Dockerfile',
       content: `${baseDockerfile.trimEnd()}\n\n${steps.join('\n')}\n`,
     },
-    { path: INSTALL, content: runtimes + mitmproxy },
-    {
-      path: TOOLS_LOCK,
-      content: packEntries(lockedStarter('agent-tools').files),
-    },
+    { path: INSTALL, content: runtimes + mitmproxy + UNLINK_MISSING_TOOLS },
+    { path: TOOLS_LOCK, content: packEntries(imageToolsLock()) },
     ...SANDBOX_IMAGE_STAGES.map((stage) => ({
       path: `stages/${stage}.sh`,
       content: stages[stage],
