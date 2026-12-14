@@ -27,13 +27,13 @@ export function defaultStack(category: string): string | undefined {
  * The `--agent` name of the first agent installed here that `run` would launch, in `SELF_RUN_AGENTS` order as `doctor`
  * lists them. With none installed, `chooseAgent`'s refusal; with none ready, the first one's own refusal.
  */
-export function firstReadyAgent(io: HostIo): string {
+export async function firstReadyAgent(io: HostIo): Promise<string> {
   const { agents } = discoverAgents(io);
   // With no agent installed, chooseAgent refuses as `run` always has, naming the agents to install.
   if (agents.length === 0) chooseAgent(io, {});
   let first: Error | null = null;
   for (const agent of agents) {
-    const refusal = runRefusal(agent, io);
+    const refusal = await runRefusal(agent, io);
     if (!refusal)
       return SELF_RUN_AGENTS.find((a) => a.kind === agent.kind)!.aliases[0]!;
     first ??= refusal;
@@ -47,11 +47,11 @@ export function firstReadyAgent(io: HostIo): string {
  * before the agent is chosen, as with every flag given. With `--model` and no `--agent`, the agent stays
  * unset, so `run` refuses several installed agents as before rather than give one of them another's model.
  */
-export function quickTryPlan(
+export async function quickTryPlan(
   args: RunArgs,
   cwd: string,
   io: HostIo,
-): { plan: RunPlan; chose: string | null } {
+): Promise<{ plan: RunPlan; chose: string | null }> {
   const stack =
     args.stack === undefined && args.repo === undefined
       ? defaultStack(args.category)
@@ -62,7 +62,7 @@ export function quickTryPlan(
   );
   const agent =
     args.agent === undefined && args.model === undefined
-      ? firstReadyAgent(io)
+      ? await firstReadyAgent(io)
       : undefined;
   if (agent !== undefined) plan.agents = [{ agent }];
   if (stack === undefined && agent === undefined) return { plan, chose: null };

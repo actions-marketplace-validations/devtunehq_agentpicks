@@ -1,9 +1,9 @@
 /**
  * ABOUTME: The working call under the names agentpicks 0.15.0 gives it, read as the working call where 0.15.0's data
  * ABOUTME: enters: a setup check's `finish_line`, as its push sends it, and a bundle check's `finishLine`, whose
- * ABOUTME: `unmeasured` says `finish_line_host_unkeyed` for working_call_host_unkeyed. 0.15.0 never sends the new name,
- * ABOUTME: so a check holding both comes from a newer client echoing a read: its new name wins and the old one is
- * ABOUTME: dropped. Removed once 0.15.0 usage ends.
+ * ABOUTME: unmeasured field says `finish_line_host_unkeyed` for working_call_host_unkeyed. 0.15.0 never sends the new
+ * ABOUTME: name, so a check holding both comes from a newer client echoing a read: its new name wins and the old one
+ * ABOUTME: is dropped. Removed once 0.15.0 usage ends.
  */
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>

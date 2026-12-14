@@ -177,7 +177,7 @@ describe('agentpicks run', () => {
     ).toBeUndefined();
     expect(fake.destroyed()).toBe(1);
 
-    // Muse Code records its pinned sandbox version.
+    // Muse Code at its pin records the pin, with no vendor lookup.
     const museFake = fakeSandboxProvider({
       artifacts: {
         'meta.json': '{"exitCode":0,"wallSec":12.5}',
@@ -198,7 +198,9 @@ describe('agentpicks run', () => {
         ],
         ctxFor(
           fakeHost({
-            commands: { muse: 'Muse Code 1.4.25 (1.4.25-R9361.1)' },
+            commands: {
+              muse: `Muse Code ${MUSE_CODE_LOCK.version.split('-')[0]} (${MUSE_CODE_LOCK.version})`,
+            },
             env: { META_API_KEY: 'meta-key-0000000000' },
           }),
           museFake.provider,

@@ -331,17 +331,23 @@ command for the first agent ready to run. --json prints one JSON object.`,
   },
   {
     name: 'agent-install',
-    synopsis: `agentpicks agent-install <agent>
-agentpicks agent-install --job <file>`,
+    synopsis: `agentpicks agent-install <agent> [--version <version|latest>]
+agentpicks agent-install --job <file> [--version <version|latest>]`,
     description: `Prints, as JSON, how to install the agent at the version this release of agentpicks
 locks: npm, the package to install globally, or for Antigravity CLI and Muse Code,
 url and sha256, the Linux build for this machine's CPU and its checksum, with
 extract naming the file to take from a .tar.gz. command is the command the agent
-installs. --job prints a list of them, one for each agent the job file's
-agents: names. The GitHub Action's install-agent input installs from it.`,
+installs. --version prints the install for that version instead, or for latest,
+the agent's latest release, looked up when it runs: npm's for an npm agent, and
+for Antigravity CLI and Muse Code the vendor's Linux build with its size and
+SHA-256. A version whose vendor publishes no SHA-256 is refused. GITHUB_TOKEN, or
+else GH_TOKEN, when set, goes to api.github.com only, for the Antigravity CLI
+lookup. --job prints a
+list of them, one for each agent the job file's agents: names. The GitHub
+Action's install-agent input installs from it.`,
     examples: [
       'agentpicks agent-install claude-code',
-      'agentpicks agent-install antigravity',
+      'agentpicks agent-install antigravity --version latest',
       'agentpicks agent-install --job agentpicks/error-tracking.yaml',
     ],
   },
@@ -373,7 +379,7 @@ Set up and run
   list           List local and DevTune jobs
   validate       Check job files
   schema         Print the job file JSON Schema
-  agent-install  Print how to install an agent at its locked version
+  agent-install  Print how to install an agent at its locked or a chosen version
   run            Run a job, or try a common job
   compare-sdk    Run one integration check against npm releases or a candidate
 

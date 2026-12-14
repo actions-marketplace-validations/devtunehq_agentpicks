@@ -13,11 +13,13 @@ import { CATEGORY_TOOLS } from '../catalogue/category-tools.generated';
 import { gitRoot, setupsRoot } from '../setup/files';
 import { SETUP_AGENTS } from '../setup/schema';
 import { planAgent } from './agent-plan';
+import { checkSandboxVersions } from './agent-releases';
 import { resolveCredentials } from './credentials';
 import { discoverAgents, type HostAgent } from './discover';
 import {
   AgentEndpointError,
   AgentModelError,
+  AgentVersionError,
   GemfilePlatformsError,
   KeychainLoginError,
   LoginExpiringError,
@@ -84,7 +86,10 @@ export function detectStacks(root: string) {
   return { stacks, stackSources: stacks.length > 0 ? packages.sources : [] };
 }
 
-export function detectRepository(cwd: string, io: HostIo): DetectedRepository {
+export async function detectRepository(
+  cwd: string,
+  io: HostIo,
+): Promise<DetectedRepository> {
   const root = setupsRoot(cwd);
   const manifest = readJson(join(root, 'package.json'));
   const fullName =
@@ -98,7 +103,7 @@ export function detectRepository(cwd: string, io: HostIo): DetectedRepository {
     ...detectStacks(root),
     packageName: fullName || null,
     tool: matchTool(fullName, remoteUrl),
-    agents: signedInAgents(io),
+    agents: await signedInAgents(io),
   };
 }
 
@@ -226,26 +231,32 @@ function matchTool(
 }
 
 /** Why `run` would refuse an installed agent before its first container. */
-export const CREDENTIAL_REFUSALS = [
+const RUN_REFUSALS = [
   AgentEndpointError,
   AgentModelError,
+  AgentVersionError,
   KeychainLoginError,
   LoginExpiringError,
   MissingCredentialsError,
 ];
 
 /**
- * Why `run` would refuse an installed agent before its first container (a model it can't run, or no
- * usable sign-in), or null when it would launch it. Any other error is thrown.
+ * Why `run` would refuse an installed agent before its first container (a model it can't run, no usable sign-in, or a
+ * version whose vendor build can't be checked), or null when it would launch it. Any other error is thrown. doctor,
+ * quick try and init read readiness here; only a binary agent's version other than its pin is looked up.
  */
-export function runRefusal(agent: HostAgent, io: HostIo): Error | null {
+export async function runRefusal(
+  agent: HostAgent,
+  io: HostIo,
+): Promise<Error | null> {
   try {
     resolveCredentials(planAgent(agent), io);
+    await checkSandboxVersions([agent], { env: io.env });
     return null;
   } catch (error) {
     if (
       error instanceof Error &&
-      CREDENTIAL_REFUSALS.some((refusal) => error instanceof refusal)
+      RUN_REFUSALS.some((refusal) => error instanceof refusal)
     )
       return error;
     throw error;
@@ -253,16 +264,18 @@ export function runRefusal(agent: HostAgent, io: HostIo): Error | null {
 }
 
 /**
- * The agents `run` could launch here now: installed, with a model it can run, and signed in, as
- * the checks before a run's first container decide.
+ * The agents `run` could launch here now: installed, with a model it can run, signed in, and at a version whose vendor
+ * build it can check, as the checks before a run's first container decide.
  */
-function signedInAgents(io: HostIo): string[] {
-  return discoverAgents(io).agents.flatMap((agent) => {
-    if (runRefusal(agent, io)) return [];
+async function signedInAgents(io: HostIo): Promise<string[]> {
+  const agents: string[] = [];
+  for (const agent of discoverAgents(io).agents) {
     const alias = SELF_RUN_AGENTS.find((a) => a.kind === agent.kind)!
       .aliases[0]!;
-    return SETUP_AGENTS.includes(alias) ? [alias] : [];
-  });
+    if (SETUP_AGENTS.includes(alias) && !(await runRefusal(agent, io)))
+      agents.push(alias);
+  }
+  return agents;
 }
 
 function readText(path: string): string | null {

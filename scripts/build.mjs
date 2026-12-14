@@ -3,17 +3,18 @@
  * dependencies inlined except the native file-lock addon, and marks it executable.
  */
 import { readFileSync } from 'node:fs';
-import { chmod } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { build } from 'esbuild';
 
-const outfile = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
+const dist = fileURLToPath(new URL('../dist', import.meta.url));
 const startersPackBase64 = readFileSync(
   fileURLToPath(new URL('../src/locks/starters.pack.gz', import.meta.url)),
 ).toString('base64');
 
-await build({
+const options = {
   entryPoints: [fileURLToPath(new URL('../src/cli.ts', import.meta.url))],
   bundle: true,
   platform: 'node',
@@ -31,9 +32,23 @@ await build({
     __AGENTPICKS_STARTERS_PACK_GZ_BASE64__: JSON.stringify(startersPackBase64),
     'import.meta.url': 'undefined',
   },
-  outfile,
   banner: { js: '#!/usr/bin/env node' },
   legalComments: 'linked',
   logLevel: 'warning',
-});
-await chmod(outfile, 0o755);
+};
+
+// Concurrent workspace launches can build together. Make the executable visible
+// only after both files are complete, and keep staging files out of the tarball.
+const staging = await mkdtemp(
+  fileURLToPath(new URL('../.agentpicks-build-', import.meta.url)),
+);
+try {
+  const outfile = join(staging, 'cli.js');
+  await build({ ...options, outfile });
+  await chmod(outfile, 0o755);
+  await mkdir(dist, { recursive: true });
+  await rename(`${outfile}.LEGAL.txt`, join(dist, 'cli.js.LEGAL.txt'));
+  await rename(outfile, join(dist, 'cli.js'));
+} finally {
+  await rm(staging, { recursive: true, force: true });
+}

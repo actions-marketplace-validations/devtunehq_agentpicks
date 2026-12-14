@@ -27,7 +27,7 @@ export interface HostAgent {
   path: string;
   /** The version installed here. */
   version: string;
-  /** The version the sandbox runs: the one installed here, or the agent's pin. */
+  /** The version the sandbox runs: the one installed here. */
   sandboxVersion: string;
   /** The model to ask for; `default` is the agent's own default. */
   model: string;
@@ -104,17 +104,24 @@ function agentChoices(): string {
   return SELF_RUN_AGENTS.map((a) => a.aliases[0]).join(', ');
 }
 
+/** A Muse Code release as Meta names it, such as 1.4.28-R10562.1. */
+const MUSE_RELEASE = /(?<![\d.])\d+\.\d+\.\d+-R\d+\.\d+(?![\d.])/;
+
 function findAgent(io: HostIo, agent: SelfRunAgent): HostAgent | null {
   const path = io.which(agent.command);
   if (!path) return null;
-  const version = parseVersion(io.version(path));
+  const output = io.version(path);
+  // Muse Code names its release after its version (`Muse Code 1.4.25 (1.4.25-R9361.1)`), which is what Meta publishes.
+  const version =
+    (agent.kind === 'muse_code' && output?.match(MUSE_RELEASE)?.[0]) ||
+    parseVersion(output);
   if (!version) return null;
   return {
     kind: agent.kind,
     name: agent.name,
     path,
     version,
-    sandboxVersion: agent.pinnedVersion ?? version,
+    sandboxVersion: version,
     ...configuredModel(io, agent.kind),
   };
 }

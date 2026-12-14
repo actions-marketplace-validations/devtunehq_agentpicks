@@ -17,6 +17,7 @@ import {
   type SandboxProvider,
 } from '../sandbox/provider';
 import type { AgentKind } from './agent-kind';
+import type { AgentPins } from './agent-pins';
 import { antigravityTranscriptError } from './antigravity';
 import {
   AGENT_TIMEOUT_SEC,
@@ -67,6 +68,8 @@ export interface SandboxRunJob {
   selfRun?: boolean;
   /** The provider's image holds the runtimes and the agent CLI (`SandboxAssetOptions.agentInstalled`). */
   agentInstalled?: boolean;
+  /** The agent pin set to install (`SandboxAssetOptions.pins`); this code's when absent. */
+  pins?: AgentPins;
 }
 
 export type RunStage =
@@ -453,6 +456,7 @@ export async function uploadRunInputs(
     | 'architecture'
     | 'selfRun'
     | 'agentInstalled'
+    | 'pins'
   >,
   promptText: string,
 ): Promise<void> {
@@ -467,6 +471,7 @@ export async function uploadRunInputs(
       architecture: job.architecture,
       selfRun: job.selfRun,
       agentInstalled: job.agentInstalled,
+      pins: job.pins,
     },
   )) {
     await box.writeFile(asset.path, asset.content);

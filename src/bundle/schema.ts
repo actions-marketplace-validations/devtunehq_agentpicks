@@ -85,8 +85,8 @@ export const BUNDLE_LIVE_CALLS_MAX = 500;
 /**
  * A use run's working call as it was graded (spec 53 §4.2, `gradeWorkingCall`): the setup's line, with its defaults
  * filled, and `met`, true when a live call the working call counts matched it, false when none did, and null (Unmeasured)
- * with why (`unmeasured`): a key the setup names wasn't set where the run ran (`unsetKeys`, of which `storedKeys` are
- * stored in DevTune), the relay failed, or the check the working call counts didn't run.
+ * with why (the unmeasured field): a key the setup names wasn't set where the run ran (`unsetKeys`, of which `storedKeys`
+ * are stored in DevTune), the relay failed, or the check the working call counts didn't run.
  */
 export const bundleWorkingCallSchema = z
   .object({

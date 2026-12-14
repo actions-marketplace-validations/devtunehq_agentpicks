@@ -2,7 +2,8 @@
   "extends": "@kit/tsconfig/base.json",
   "compilerOptions": {
     "tsBuildInfoFile": "node_modules/.cache/tsbuildinfo.json",
-    "types": ["node"]
+    "types": ["node"],
+    "allowImportingTsExtensions": true
   },
   "include": ["src", "*.ts"],
   "exclude": ["node_modules"]

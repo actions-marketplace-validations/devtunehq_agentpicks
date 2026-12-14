@@ -1,36 +1,36 @@
 /**
  * ABOUTME: The files a run uploads into the sandbox before setup, built for one
- * environment, category and agent: the scripts, plus the committed starter and agent tools,
- * packed for `unpack`. Also the files a self-run's agent image is built from, which install one
+ * environment, category and agent: the scripts, plus the committed starter and the agent tools
+ * of an agent pin set (this code's unless a hosted run's test recorded another), packed for `unpack`. Also the files a self-run's agent image is built from, which install one
  * agent CLI on the sandbox image as setup.sh does.
  */
 import type { EarlyStopPatterns } from '../catalogue/early-stop';
 import type { EnvironmentDefinition } from '../catalogue/environments';
 import { packEntries } from '../locks/locked-files';
 import type { AgentKind } from '../run/agent-kind';
+import { type AgentPins, CODE_AGENT_PINS } from '../run/agent-pins';
 import {
   agentVersionInstallScript,
   agentVersionSetupScript,
 } from '../run/agent-version';
 import {
-  INSTALL_ANTIGRAVITY_SH,
   RUN_ANTIGRAVITY_SH,
   antigravityRunScript,
   antigravitySetupScript,
+  installAntigravityScript,
 } from '../run/antigravity';
 import {
-  INSTALL_MUSE_CODE_SH,
   RUN_MUSE_SELF_RUN_SH,
   RUN_MUSE_SH,
+  installMuseCodeScript,
   museCodeRunScript,
   museCodeSetupScript,
 } from '../run/muse-code';
 import {
-  INSTALL_OPENCODE_SH,
+  installOpencodeScript,
   opencodeRunScript,
   opencodeSetupScript,
 } from '../run/opencode';
-import { OPENCODE_LOCK } from '../run/opencode-lock';
 import { OPENCODE_MODELS_JSON } from '../run/opencode-models';
 import { PI_RUN_SH, PI_SETUP_SH, piRunScript, piSetupScript } from '../run/pi';
 import { forArchitecture, type SandboxArchitecture } from './architecture';
@@ -75,6 +75,8 @@ export interface SandboxAssetOptions {
    * installing them. A self-run's sandbox does.
    */
   agentInstalled?: boolean;
+  /** The agent pin set to install: the one a hosted run's test recorded. This code's (`CODE_AGENT_PINS`) when absent. */
+  pins?: AgentPins;
 }
 
 /**
@@ -91,6 +93,7 @@ export function buildSandboxAssets(
     architecture = 'x86_64',
     selfRun = false,
     agentInstalled = false,
+    pins = CODE_AGENT_PINS,
   }: SandboxAssetOptions = {},
 ): SandboxAsset[] {
   // The customer's own files are copied as committed, never rewritten for the architecture.
@@ -102,12 +105,13 @@ export function buildSandboxAssets(
     repository,
     selfRun,
     agentInstalled,
+    pins,
   ).map((asset) =>
     asset.path === REPOSITORY_TSV
       ? asset
       : {
           path: asset.path,
-          content: forArchitecture(asset.content, architecture),
+          content: forArchitecture(asset.content, architecture, pins),
         },
   );
 }
@@ -131,7 +135,9 @@ export function agentImageAssets(
   }: Pick<SandboxAssetOptions, 'agentVersion' | 'architecture'>,
 ): SandboxAsset[] {
   return [
-    ...agentFiles(agent, agentVersion, false).filter((file) => !file.launch),
+    ...agentFiles(agent, agentVersion, false, CODE_AGENT_PINS).filter(
+      (file) => !file.launch,
+    ),
     {
       path: AGENT_IMAGE_INSTALL_SH,
       content: agentLayerInstallScript(setupScript(agent, agentVersion)),
@@ -152,10 +158,11 @@ function x86_64Assets(
   repository: SandboxRepository | undefined,
   selfRun: boolean,
   agentInstalled: boolean,
+  pins: AgentPins,
 ): SandboxAsset[] {
   const setup = setupScript(agent, agentVersion);
   return [
-    ...agentFiles(agent, agentVersion, selfRun),
+    ...agentFiles(agent, agentVersion, selfRun, pins),
     {
       path: `${SANDBOX_ROOT}/setup.sh`,
       content: agentInstalled ? installedSetupScript(setup) : setup,
@@ -183,7 +190,7 @@ function x86_64Assets(
     { path: `${SANDBOX_ROOT}/stop-agent.sh`, content: STOP_AGENT_SH },
     { path: `${SANDBOX_ROOT}/logger.py`, content: LOGGER_PY },
     { path: `${SANDBOX_ROOT}/capture-sources.py`, content: CAPTURE_SOURCES_PY },
-    agentToolsAsset(),
+    agentToolsAsset(pins),
     ...(repository
       ? [{ path: REPOSITORY_TSV, content: repository.packed }]
       : starterFiles(environment)),
@@ -212,11 +219,15 @@ function setupScript(
   return agent && agentVersion ? agentVersionSetupScript(setup) : setup;
 }
 
-/** The agent's own files, which its install and its launch read; `launch` marks the ones only its launch reads. */
+/**
+ * The agent's own files, which its install and its launch read, the install's from `pins`; `launch` marks the ones
+ * only its launch reads.
+ */
 function agentFiles(
   agent: AgentKind | undefined,
   agentVersion: string | undefined,
   selfRun: boolean,
+  pins: AgentPins,
 ): (SandboxAsset & { launch?: boolean })[] {
   return [
     ...(agent && agentVersion
@@ -231,7 +242,7 @@ function agentFiles(
       ? [
           {
             path: `${SANDBOX_ROOT}/pi-tools.tsv`,
-            content: packEntries(lockedStarter('pi-tools').files),
+            content: packEntries(pins.piTools.files),
           },
           { path: `${SANDBOX_ROOT}/pi-setup.sh`, content: PI_SETUP_SH },
           {
@@ -245,7 +256,7 @@ function agentFiles(
       ? [
           {
             path: `${SANDBOX_ROOT}/install-muse-code.sh`,
-            content: INSTALL_MUSE_CODE_SH,
+            content: installMuseCodeScript(pins.museCode),
           },
           {
             path: `${SANDBOX_ROOT}/run-muse.sh`,
@@ -258,7 +269,7 @@ function agentFiles(
       ? [
           {
             path: `${SANDBOX_ROOT}/install-antigravity.sh`,
-            content: INSTALL_ANTIGRAVITY_SH,
+            content: installAntigravityScript(pins.antigravity),
           },
           {
             path: `${SANDBOX_ROOT}/run-antigravity.sh`,
@@ -276,22 +287,22 @@ function agentFiles(
           },
           {
             path: `${SANDBOX_ROOT}/install-opencode.sh`,
-            content: INSTALL_OPENCODE_SH,
+            content: installOpencodeScript(pins.opencode),
           },
           {
             path: `${SANDBOX_ROOT}/opencode-tools.tsv`,
-            content: packEntries(OPENCODE_LOCK.files),
+            content: packEntries(pins.opencode.lock.files),
           },
         ]
       : []),
   ];
 }
 
-/** The agent CLIs' and pnpm's committed lock, which every setup installs from. */
-function agentToolsAsset(): SandboxAsset {
+/** The agent CLIs' and pnpm's lock `pins` name, which every setup installs from. */
+function agentToolsAsset(pins: AgentPins): SandboxAsset {
   return {
     path: `${SANDBOX_ROOT}/agent-tools.tsv`,
-    content: packEntries(lockedStarter('agent-tools').files),
+    content: packEntries(pins.agentTools.files),
   };
 }
 

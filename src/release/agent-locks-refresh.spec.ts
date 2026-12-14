@@ -275,7 +275,6 @@ describe('agent-locks:refresh', () => {
     ]);
     expect(changedLines('opencode', after('opencode'))).toEqual([
       "export const OPENCODE_VERSION = '9.1.0';",
-      'test "$(opencode --version)" = "9.1.0"',
     ]);
     const packageJson =
       '{"name": "agent-picks-opencode", "private": true, "dependencies": {"opencode-ai": "9.1.0", "@opencode-ai/plugin": "9.1.0"}}';

@@ -93,6 +93,11 @@ export class AgentSelectionError extends Error {
   override readonly name = 'AgentSelectionError';
 }
 
+/** The agent version to install can't be looked up, or its vendor publishes no SHA-256 to check its build against. */
+export class AgentVersionError extends Error {
+  override readonly name = 'AgentVersionError';
+}
+
 /** The agent's model cannot be run as configured. */
 export class AgentModelError extends Error {
   override readonly name = 'AgentModelError';

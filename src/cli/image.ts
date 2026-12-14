@@ -20,7 +20,7 @@ import {
   AGENT_IMAGE_INSTALL_SH,
   agentImageAssets,
 } from '../assets/sandbox-assets';
-import { isVersionedAgent } from '../run/agent-version';
+import { overlayVersion } from '../run/agent-version';
 import { SETUP_TIMEOUT_SEC } from '../run/limits';
 import {
   SANDBOX_IMAGE_STEPS,
@@ -368,12 +368,11 @@ async function agentImageRecipe({
     throw new Error(
       `inspecting the sandbox image ${sandbox} failed: ${base.stderr.trim()}`,
     );
-  // A self-run installs the version an agent with an npm release reports here; the others run their pins.
+  // A self-run installs the version the agent reports here over its pin, unless that is the pin.
   const architecture = sandboxArchitecture(platform);
+  const agentVersion = overlayVersion(agent.kind, agent.sandboxVersion);
   const assets = agentImageAssets(agent.kind, {
-    ...(isVersionedAgent(agent.kind)
-      ? { agentVersion: agent.sandboxVersion }
-      : {}),
+    ...(agentVersion ? { agentVersion } : {}),
     architecture,
   });
   const dockerfile = `FROM ${sandbox}\nCOPY root/ /\nRUN ["bash", "-lc", "${AGENT_IMAGE_RUN}"]\n`;

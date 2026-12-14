@@ -3,8 +3,9 @@
  * and fail, the exit code, the --json shape, disk/image/cache accounting, and that no credential
  * value reaches its text or JSON output.
  */
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { MUSE_CODE_LOCK } from '../run/muse-code-lock';
 import { sandboxImageContext } from '../sandbox-image/context';
 import { DockerRequiredError } from '../sandbox/docker';
 import { planAgent } from './agent-plan';
@@ -14,6 +15,7 @@ import { TARGET } from './fake-devtune';
 import { FAKE_HOME, FAKE_NOW, fakeHost, SHIPPED_DOCKERFILE } from './fake-host';
 import { savedSession } from './fake-oauth';
 import { RUNNER } from './help';
+import { detectRepository, runRefusal } from './init-detect';
 import { main } from './main';
 import { defaultStack, firstReadyAgent } from './quick-try';
 import { SANDBOX_IMAGE_FORMAT } from './sandbox-image';
@@ -189,6 +191,10 @@ async function doctor(
   return { code, lines: ctx.lines, errors: ctx.errors };
 }
 
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
 describe('agentpicks doctor', () => {
   it('checks a ready machine, picks the first ready agent for Next:, and omits Next: when blocked', async () => {
     const okRes = await doctor(READY);
@@ -206,7 +212,7 @@ describe('agentpicks doctor', () => {
       const { code, lines } = await doctor(machine);
       expect(code).toBe(0);
       expect(lines.at(-1)).toBe(NEXT);
-      expect(firstReadyAgent(fakeHost(machine))).toBe(
+      expect(await firstReadyAgent(fakeHost(machine))).toBe(
         machine === codex ? 'claude-code' : 'codex',
       );
     }
@@ -830,6 +836,69 @@ describe('agentpicks doctor', () => {
       expect(bad.code).toBe(1);
       expect(bad.lines.at(-1)).toContain("can't be read");
     }
+  });
+
+  it('marks a binary agent not ready when run would refuse its version, as run says, and looks up nothing for a pin or an npm agent', async () => {
+    const asked: string[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
+      const url = String(input);
+      asked.push(url);
+      return url === 'https://api.meta.ai/muse-code/channels/muse-stable'
+        ? Response.json({
+            version: MUSE_CODE_LOCK.version,
+            manifest_url: 'https://muse.example/manifest.json',
+            state: 'public',
+          })
+        : new Response('{}', { status: 503 });
+    });
+    const muse = (
+      release: string,
+      others: Record<string, string> = READY.commands,
+    ) => ({
+      commands: {
+        ...others,
+        muse: `Muse Code ${release.split('-')[0]} (${release})`,
+      },
+      env: { ...READY.env, META_API_KEY: 'meta-key-0000000000' },
+    });
+    const agentLine = (lines: string[], name: string) =>
+      lines.find((line) => line.includes(`${name} `) && line.includes(' at '));
+
+    // Claude Code and Muse Code at its pin are ready with no lookup.
+    const pinned = await doctor(muse(MUSE_CODE_LOCK.version));
+    expect(agentLine(pinned.lines, 'Muse Code')).toContain('ready to run');
+    expect(asked).toEqual([]);
+
+    // A Muse Code release that is neither the pin nor muse-stable: not ready, with run's own refusal as the fix.
+    const onlyMuse = fakeHost(muse('1.4.25-R9361.1', {}));
+    const refusal = (
+      await runRefusal(chooseAgent(onlyMuse, { agent: 'muse-code' }), onlyMuse)
+    )?.message;
+    expect(refusal).toBeTruthy();
+    const old = await doctor(muse('1.4.25-R9361.1'));
+    expect(agentLine(old.lines, 'Muse Code')).toContain('not ready to run');
+    expect(old.lines.join('\n')).toContain(refusal);
+    const json = await doctor(muse('1.4.25-R9361.1'), doctorHost(), ['--json']);
+    expect(JSON.parse(json.lines.join('\n')).checks).toContainEqual(
+      expect.objectContaining({
+        check: 'agent',
+        agent: 'muse-code',
+        ready: false,
+        fix: expect.stringContaining(refusal!),
+      }),
+    );
+    // Neither quick try nor init detection chooses it.
+    await expect(firstReadyAgent(onlyMuse)).rejects.toThrow(refusal);
+    expect((await detectRepository('/', onlyMuse)).agents).toEqual([]);
+
+    // A lookup that fails is a failed lookup, not ready.
+    const agy = await doctor({
+      commands: { agy: '9.3.0' },
+      env: { GEMINI_API_KEY: 'AIza-customer-key-0000' },
+    });
+    expect(agentLine(agy.lines, 'Antigravity CLI')).toContain(
+      'not ready to run',
+    );
   });
 
   it('prints --json shape, never leaks secrets/URLs/passwords in text or JSON, and refuses bad CLI flags', async () => {

@@ -78,7 +78,15 @@ export function opencodeProviderEnv(
   };
 }
 
-export const INSTALL_OPENCODE_SH = script`#!/usr/bin/env bash
+/**
+ * install-opencode.sh for the OpenCode `version` a pin set names; its graph comes from the set's lock, which a run
+ * uploads beside it as opencode-tools.tsv.
+ */
+export function installOpencodeScript({ version }: { version: string }) {
+  return `${INSTALL_OPENCODE_STEPS}test "$(opencode --version)" = "${version}"\n`;
+}
+
+const INSTALL_OPENCODE_STEPS = script`#!/usr/bin/env bash
 # Install only the committed npm graph, including the platform binary's integrity.
 set -euo pipefail
 S=/opt/agent-picks
@@ -92,8 +100,12 @@ ln -sf $S/opencode-tools/node_modules/.bin/opencode $S/node/bin/opencode
 mkdir -p $S/opencode-home/config/opencode
 cp $S/opencode-tools/package.json $S/opencode-tools/package-lock.json $S/opencode-home/config/opencode/
 ln -sfn $S/opencode-tools/node_modules $S/opencode-home/config/opencode/node_modules
-test "$(opencode --version)" = "1.19.6"
 `;
+
+/** install-opencode.sh for this code's OpenCode. */
+export const INSTALL_OPENCODE_SH = installOpencodeScript({
+  version: OPENCODE_VERSION,
+});
 
 const RUN_OPENCODE_SH = script`  setsid -w bash $S/agent-session.sh $S/agent.sid timeout "$TIMEOUT" opencode run --dir "$APP" --format json --auto --model "$MODEL" "$PROMPT" > $OUT/transcript.jsonl 2> $OUT/agent.err
   code=$?`;

@@ -32,9 +32,13 @@ inputs:
     description: The coding agent to run (--agent), in place of the job's agents, or when more than one is installed on the runner. claude-code, codex, opencode, pi, antigravity or muse-code; muse-code needs 0.7.0 or later.
     required: false
   install-agent:
-    description: Set to true to install the agent named by agent, at the version this release locks, before the run (agentpicks agent-install prints it). Without agent, installs each agent the job file's agents lists. Installs into the runner's temporary directory and adds it to the job's PATH, without sudo. Needs agent, or a job file in the workspace that lists agents.
+    description: Set to true to install the agent named by agent, at agent-version, before the run, as agentpicks agent-install <agent> --version <agent-version> prints it. Without agent, installs each agent the job file's agents lists, as agentpicks agent-install --job <file> --version <agent-version> prints them. Installs into the runner's temporary directory and adds it to the job's PATH, without sudo. Needs agent, or a job file in the workspace that lists agents.
     required: false
     default: 'false'
+  agent-version:
+    description: The version install-agent installs. latest is each agent's latest release, looked up when the job runs, so a later job can install a newer one. To pin, set the release version to install; a version names one agent's release, so a job file that lists several agents needs agent set with it. Antigravity CLI and Muse Code install only a build whose vendor publishes a SHA-256, which for Muse Code is its muse-stable release or the version agentpicks pins.
+    required: false
+    default: latest
   model:
     description: The model to ask for (--model). OpenCode and Pi need one, such as anthropic/claude-sonnet-5-5.
     required: false
@@ -85,6 +89,7 @@ runs:
         INPUT_CONCURRENCY: ${{ inputs.concurrency }}
         INPUT_AGENT: ${{ inputs.agent }}
         INPUT_INSTALL_AGENT: ${{ inputs.install-agent }}
+        INPUT_AGENT_VERSION: ${{ inputs.agent-version }}
         INPUT_MODEL: ${{ inputs.model }}
         INPUT_ONLY: ${{ inputs.only }}
         INPUT_OUT: ${{ inputs.out }}
@@ -93,6 +98,9 @@ runs:
         INPUT_DEVTUNE_API_KEY: ${{ inputs.devtune-api-key }}
         INPUT_DEVTUNE_PROJECT_ID: ${{ inputs.devtune-project-id }}
         INPUT_DEVTUNE_API_BASE_URL: ${{ inputs.devtune-api-base-url }}
+        # agent-install and run send it only to api.github.com, to look up Antigravity CLI releases within the
+        # repository's GitHub limit rather than the runner address's. npm and curl below run without it.
+        GITHUB_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
 
@@ -224,14 +232,17 @@ runs:
         # registry or the shell npm runs with while the step holds the DevTune and agent keys.
         cd "${RUNNER_TEMP:-$(mktemp -d)}"
 
-        # The agent's version is the one this CLI version locks, which agent-install prints, so it
-        # has one source; without agent, it prints one for each agent the job file lists. They are
-        # installed before bundle-dir is set, so a failed install leaves no summary to write.
+        # agent-install prints the install for agent-version, with the size and SHA-256 its vendor
+        # publishes for a binary agent, so the check below has one source; without agent, it prints
+        # one for each agent the job file lists. They are installed before bundle-dir is set, so a
+        # failed install leaves no summary to write.
         if [ "$INPUT_INSTALL_AGENT" = true ]; then
+          version_args=()
+          if [ -n "$INPUT_AGENT_VERSION" ]; then version_args=(--version "$INPUT_AGENT_VERSION"); fi
           if [ -n "$INPUT_AGENT" ]; then
-            installs="[$(npx --yes "@devtune/agentpicks@$version" agent-install "$INPUT_AGENT")]"
+            installs="[$(npx --yes "@devtune/agentpicks@$version" agent-install "$INPUT_AGENT" "${version_args[@]}")]"
           else
-            installs="$(npx --yes "@devtune/agentpicks@$version" agent-install --job "${args[0]}")"
+            installs="$(npx --yes "@devtune/agentpicks@$version" agent-install --job "${args[0]}" "${version_args[@]}")"
           fi
           count="$(node -p 'JSON.parse(process.argv[1]).length' -- "$installs")"
           if [ "$count" -eq 0 ]; then
@@ -250,16 +261,22 @@ runs:
             field() { node -p 'JSON.parse(process.argv[1])[process.argv[2]][process.argv[3]] ?? ""' -- "$installs" "$i" "$1"; }
             agent_name="$(field agent)"
             agent_command="$(field command)"
+            agent_release="$(field version)"
             npm_spec="$(field npm)"
             url="$(field url)"
+            size="$(field size)"
             sha256="$(field sha256)"
             extract="$(field extract)"
             if [ -n "$npm_spec" ]; then
               env "${no_secrets[@]}" npm install --global --prefix "$agent_dir" --no-audit --no-fund -- "$npm_spec"
             else
               env "${no_secrets[@]}" curl -fsSL --proto '=https' -o "$agent_dir/download" -- "$url"
+              if [ -n "$size" ] && [ "$(wc -c < "$agent_dir/download" | tr -d ' ')" != "$size" ]; then
+                echo "::error::The $agent_name $agent_release download from $url isn't the $size bytes agentpicks agent-install printed, so it wasn't installed." >&2
+                exit 1
+              fi
               if ! printf '%s  %s\n' "$sha256" "$agent_dir/download" | sha256sum -c - >/dev/null 2>&1; then
-                echo "::error::The $agent_name download from $url doesn't match the SHA-256 agentpicks $version locks, so it wasn't installed." >&2
+                echo "::error::The $agent_name $agent_release download from $url doesn't match the SHA-256 agentpicks agent-install printed, so it wasn't installed." >&2
                 exit 1
               fi
               if [ -n "$extract" ]; then
