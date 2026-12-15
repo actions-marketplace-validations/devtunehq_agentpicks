@@ -1,6 +1,6 @@
 /**
  * ABOUTME: Covers `ensureSandboxImage`, `sandboxImageReuse`, `parseSandboxImage`, `pinnedImage`, and
- * `localRecipe` parity with the release context script: digest pulls, recipe reuse/replacement,
+ * `sandboxInputs` parity with the release context script: digest pulls, recipe reuse/replacement,
  * fallback builds, classic builder, interrupt handling, and remote-builder/build failure errors.
  */
 import { execFileSync } from 'node:child_process';
@@ -16,10 +16,11 @@ import {
 } from '../sandbox-image/context';
 import type { SandboxPlatform } from '../sandbox/platform';
 import { FAKE_DOCKER_DIR, fakeHost, SHIPPED_DOCKERFILE } from './fake-host';
+import { hostIo } from './host';
 import type { DockerBuild, DockerRun } from './image';
 import {
   ensureSandboxImage,
-  localRecipe,
+  sandboxInputs,
   parseSandboxImage,
   pinnedImage,
   SANDBOX_IMAGE_FORMAT,
@@ -187,7 +188,6 @@ async function ensure(
     signal,
     run = docker.run,
     build = docker.build,
-    verbose,
   }: {
     pinned?: boolean;
     env?: Record<string, string>;
@@ -195,7 +195,6 @@ async function ensure(
     signal?: AbortSignal;
     run?: DockerRun;
     build?: DockerBuild;
-    verbose?: boolean;
   } = {},
 ) {
   const steps: string[] = [];
@@ -210,7 +209,6 @@ async function ensure(
     env,
     run,
     build,
-    verbose,
     before: async (step) => void steps.push(step),
     notice: (line) => notices.push(line),
     signal,
@@ -288,7 +286,7 @@ describe('ensureSandboxImage', () => {
       },
     });
     const fb = await ensure(d2);
-    expect(fb.notices[0]).toContain('Building it here instead.');
+    expect(fb.notices.join()).not.toContain('dial tcp');
     expect(fb.steps).toEqual(['pull', 'build']);
     expect(fb.result.source).toBe('built');
     expectRecipeBuild(d2);
@@ -297,7 +295,7 @@ describe('ensureSandboxImage', () => {
     const d3 = daemon({ pulledPlatform: 'linux/arm64' });
     const wrongPlat = await ensure(d3);
     expect(wrongPlat.result.source).toBe('built');
-    expect(wrongPlat.notices[0]).toContain('for linux/amd64 after the pull');
+    expect(wrongPlat.notices[0]).toContain('verify');
 
     // Failed pull + failed build retries pull on next attempt
     const d4 = daemon();
@@ -311,7 +309,10 @@ describe('ensureSandboxImage', () => {
         run: retryRun,
         build: async () => ({ exitCode: 1, output: 'err\n' }),
       }),
-    ).rejects.toThrow('docker build exit 1');
+    ).rejects.toMatchObject({
+      step: 'build',
+      message: expect.stringContaining(REF),
+    });
     expect((await ensure(d4, { run: retryRun })).result.source).toBe('pulled');
     expect(pulls).toBe(2);
   });
@@ -331,7 +332,7 @@ describe('ensureSandboxImage', () => {
     const noBuildx = daemon({ buildx: false });
     await ensure(noBuildx, { pinned: false });
     expect(noBuildx.buildOptions).toEqual([
-      { stream: false, signal: undefined, env: { DOCKER_BUILDKIT: '0' } },
+      { signal: undefined, env: { DOCKER_BUILDKIT: '0' } },
     ]);
 
     const arm = daemon();
@@ -356,29 +357,69 @@ describe('ensureSandboxImage', () => {
     ).rejects.toThrow('This operation was aborted');
     expect(commands(dInt.calls)).toEqual(['image inspect']);
 
-    // Remote builder leaving no local tag + failed builds (quiet tail & verbose)
+    // A successful build without a verifiable local tag cannot start a run.
     await expect(
       ensure(daemon(), {
         pinned: false,
         build: async () => ({ exitCode: 0, output: '' }),
       }),
-    ).rejects.toThrow(/has no agentpicks-sandbox:0\.2\.0 for linux\/amd64/);
+    ).rejects.toMatchObject({
+      step: 'verify',
+      message: expect.stringMatching(
+        /depot configure-docker --uninstall.*docker buildx use default/,
+      ),
+    });
+  });
 
-    const log = Array.from({ length: 100 }, (_, i) => `#${i + 1} step`);
+  it.each(['pull', 'tag'])(
+    'recovers from a rejected %s without showing daemon output',
+    async (step) => {
+      const d = daemon();
+      const { result, notices } = await ensure(d, {
+        run: async (args, options) => {
+          if (args[0] === step) throw new Error('private Docker endpoint');
+          return d.run(args, options);
+        },
+      });
+      expect(result.source).toBe('built');
+      expect(notices.join()).toContain(step);
+      expect(notices.join()).not.toContain('private');
+    },
+  );
+
+  it('stops on an interrupted tag without starting a fallback build', async () => {
+    const d = daemon();
+    const stop = new AbortController();
     await expect(
-      ensure(daemon(), {
-        pinned: false,
-        verbose: false,
-        build: async () => ({ exitCode: 1, output: `${log.join('\n')}\n` }),
+      ensure(d, {
+        signal: stop.signal,
+        run: async (args, options) => {
+          if (args[0] === 'tag') {
+            stop.abort();
+            throw new Error('interrupted');
+          }
+          return d.run(args, options);
+        },
       }),
-    ).rejects.toThrow(log.slice(-40).join('\n'));
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(d.dockerfiles).toEqual([]);
+  });
+
+  it('withholds an unverified build and never suggests a pull when disabled', async () => {
+    const d = daemon();
     await expect(
-      ensure(daemon(), {
-        pinned: false,
-        verbose: true,
-        build: async () => ({ exitCode: 1, output: '' }),
+      ensure(d, {
+        env: { AGENTPICKS_NO_PULL: '1' },
+        run: async (args, options) =>
+          args[1] === 'inspect'
+            ? { exitCode: 0, stdout: 'linux/amd64 1 [] [] {}', stderr: '' }
+            : d.run(args, options),
       }),
-    ).rejects.toThrow(/Docker's output is above\.$/);
+    ).rejects.toMatchObject({
+      step: 'verify',
+      message: expect.not.stringContaining(REF),
+    });
+    expect(commands(d.calls)).not.toContain('image rm');
   });
 
   it('reuses valid pinned/recipe images and replaces mismatched recipe, unlabeled, or wrong-platform tags', async () => {
@@ -499,10 +540,14 @@ describe('sandboxImageReuse, pinnedImage, and release recipe parity', () => {
       ),
     );
     const dockerDir = join(__dirname, '../../docker');
-    const read = (p: string) => readFileSync(p, 'utf8');
+    const read = hostIo().readFile;
     expect(printed).toMatchObject({
-      x86_64: { recipe: localRecipe(dockerDir, 'linux/amd64', read) },
-      aarch64: { recipe: localRecipe(dockerDir, 'linux/arm64', read) },
+      x86_64: {
+        recipe: sandboxInputs(dockerDir, 'linux/amd64', read).context.recipe,
+      },
+      aarch64: {
+        recipe: sandboxInputs(dockerDir, 'linux/arm64', read).context.recipe,
+      },
     });
   });
 });

@@ -12,6 +12,8 @@ import { parse, type ParseError } from 'jsonc-parser';
 
 export interface HostIo {
   env: Record<string, string | undefined>;
+  /** Release lookup for a local run, defaulting to the platform fetch. */
+  fetch?: typeof globalThis.fetch;
   home: string;
   platform: NodeJS.Platform;
   arch: string;

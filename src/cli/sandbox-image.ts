@@ -19,14 +19,16 @@ import {
 } from '../sandbox-image/context';
 import { DOCKER_SANDBOX_LABEL, docker } from '../sandbox/docker';
 import type { SandboxPlatform } from '../sandbox/platform';
+import {
+  dockerFailure,
+  DockerSetupError,
+  type DockerStep,
+} from './docker-setup';
 import type { HostIo } from './host';
 import {
-  buildFailure,
   builderEnv,
-  dockerBuild,
   type DockerBuild,
   type DockerRun,
-  remoteBuilderMessage,
   removeOlderImages,
   sandboxImageTag,
 } from './image';
@@ -34,6 +36,8 @@ import {
 /** Where the release publishes the sandbox image. */
 export const PUBLISHED_SANDBOX_REPOSITORY =
   'ghcr.io/devtunehq/agentpicks-sandbox';
+
+const SHA256_DIGEST = /^sha256:[0-9a-f]{64}$/;
 
 /** The label holding the recipe hash a sandbox image was built from (`sandboxImageContext`). */
 export const RECIPE_LABEL = `${DOCKER_SANDBOX_LABEL}.recipe`;
@@ -60,11 +64,9 @@ export function pinnedImage(
   const digest = ref.slice(`${PUBLISHED_SANDBOX_REPOSITORY}@`.length);
   if (
     !ref.startsWith(`${PUBLISHED_SANDBOX_REPOSITORY}@`) ||
-    !/^sha256:[0-9a-f]{64}$/.test(digest)
+    !SHA256_DIGEST.test(digest)
   )
-    throw new Error(
-      `${path} doesn't name the sandbox image by digest. Reinstall @devtune/agentpicks.`,
-    );
+    throw new DockerSetupError('pin');
   return { ref, digest };
 }
 
@@ -80,19 +82,23 @@ function json(text: string): unknown {
   }
 }
 
-/**
- * The recipe hash of the sandbox image this version builds for `platform`, from the Dockerfile shipped in
- * `dockerfileDir`; null when that file can't be read.
- */
-export function localRecipe(
+// Even a cached image needs the package recipe for the reuse check.
+export function sandboxInputs(
   dockerfileDir: string,
   platform: SandboxPlatform,
   readFile: HostIo['readFile'],
-): string | null {
-  const base = readFile(join(dockerfileDir, 'Dockerfile'));
-  return base === null
-    ? null
-    : sandboxImageContext(base, sandboxArchitecture(platform)).recipe;
+) {
+  try {
+    const pin = pinnedImage(dockerfileDir, readFile);
+    const base = readFile(join(dockerfileDir, 'Dockerfile'));
+    if (!base?.trim()) throw new DockerSetupError('recipe');
+    return {
+      pin,
+      context: sandboxImageContext(base, sandboxArchitecture(platform)),
+    };
+  } catch (error) {
+    throw dockerFailure(error, 'recipe');
+  }
 }
 
 /** `docker image inspect`'s format for a sandbox image, read by `parseSandboxImage`. */
@@ -131,16 +137,15 @@ export function parseSandboxImage(text: string): SandboxImageState {
 /**
  * How a sandbox image may be reused for `platform`: `pulled` when Docker knows it by the pinned digest (compared by
  * digest, since Docker also lists a digest under each local tag's name), `built` when its recipe label is the recipe
- * this version builds, null when neither holds or it is for another platform. A null `platform` (unknown) matches
- * any.
+ * this version builds, null when neither holds or it is for another platform.
  */
 export function sandboxImageReuse(
   image: SandboxImageState,
-  platform: SandboxPlatform | null,
+  platform: SandboxPlatform,
   pin: PinnedImage | null,
   recipe: string | null,
 ): 'pulled' | 'built' | null {
-  if (platform !== null && image.platform !== platform) return null;
+  if (image.platform !== platform) return null;
   if (pin && image.repoDigests.some((ref) => ref.endsWith(`@${pin.digest}`)))
     return 'pulled';
   return recipe !== null && image.recipe === recipe ? 'built' : null;
@@ -151,7 +156,8 @@ export function publishedDigest(image: SandboxImageState): string | null {
   const ref = image.repoDigests.find((r) =>
     r.startsWith(`${PUBLISHED_SANDBOX_REPOSITORY}@`),
   );
-  return ref ? ref.slice(ref.indexOf('@') + 1) : null;
+  const digest = ref?.slice(ref.indexOf('@') + 1);
+  return digest && SHA256_DIGEST.test(digest) ? digest : null;
 }
 
 /** Whether the pull is turned off: `AGENTPICKS_NO_PULL` set to a non-empty value. */
@@ -159,33 +165,22 @@ export function pullDisabled(env: HostIo['env']): boolean {
   return Boolean(env.AGENTPICKS_NO_PULL);
 }
 
-/** The first line of a failed Docker command's error, else of its output, else its exit code. */
-function firstErrorLine(r: {
-  exitCode: number;
-  stdout: string;
-  stderr: string;
-}): string {
-  const line = (text: string) =>
-    text
-      .split('\n')
-      .map((l) => l.trim())
-      .find(Boolean);
-  return line(r.stderr) ?? line(r.stdout) ?? `docker exit ${r.exitCode}`;
+type PullFailure = 'pull' | 'tag' | 'verify';
+
+const pullProblems = {
+  pull: 'Could not complete the sandbox image pull from ghcr.io.',
+  tag: 'Could not tag the pulled sandbox image.',
+  verify: 'Could not verify the sandbox image after the pull.',
+};
+
+export function pullCommand(pin: PinnedImage, platform: SandboxPlatform) {
+  return `docker pull --platform ${platform} ${pin.ref}`;
 }
 
 /**
- * This runner version's sandbox image for `platform`. The image under its tag is reused when `sandboxImageReuse`
- * allows it. Otherwise, with a pin (`images.json`) and no `AGENTPICKS_NO_PULL` in `env`, the pinned image is pulled for
- * the platform by digest and tagged; Docker's output is kept, never printed. When that pull fails, `notice` gets one
- * line saying so, with Docker's first error line, and the image is built here from the same recipe, labelled as the
- * published image is, replacing whatever held the tag, on the classic builder when Docker has no buildx
- * (`builderEnv`). An image pulled or built that still fails the check is not
- * used. Every other runner version's labelled image is removed once this one is in place. `before` runs just before
- * a pull or build starts (its stage), and refuses it by throwing. With `verbose` the build's output streams to
- * stderr; otherwise only a failed build shows it, as the end of its output in the error. Aborting `signal` stops a
- * pull or build, and no tag is written for an interrupted pull. Two invocations at once may both pull, tagging the
- * same digest (harmless), or one may build while the other pulls: the tag ends on whichever finished last, both pass
- * the check, and the other image stays, untagged, until `cleanup`.
+ * Reuse only a matching image. Try the published digest when allowed, then the local recipe.
+ * A failed pull, tag or verification can recover by building. Keep Docker output out of
+ * diagnostics, including when both attempts fail. An interrupt or a refused preflight stops setup.
  */
 export async function ensureSandboxImage({
   version,
@@ -194,10 +189,9 @@ export async function ensureSandboxImage({
   readFile,
   env,
   run = docker,
-  build = dockerBuild,
+  build = docker,
   before,
   notice = () => {},
-  verbose = false,
   signal,
 }: {
   version: string;
@@ -210,7 +204,6 @@ export async function ensureSandboxImage({
   build?: DockerBuild;
   before?: (step: 'pull' | 'build') => Promise<void>;
   notice?: (line: string) => void;
-  verbose?: boolean;
   /** Stops a pull or build: an interrupt. */
   signal?: AbortSignal;
 }): Promise<{
@@ -219,13 +212,7 @@ export async function ensureSandboxImage({
   removed: string[];
 }> {
   const tag = sandboxImageTag(version);
-  const pin = pinnedImage(dockerfileDir, readFile);
-  const base = readFile(join(dockerfileDir, 'Dockerfile'));
-  if (base === null)
-    throw new Error(
-      `${join(dockerfileDir, 'Dockerfile')} can't be read, so agentpicks can't check or build its sandbox image. Reinstall @devtune/agentpicks.`,
-    );
-  const context = sandboxImageContext(base, sandboxArchitecture(platform));
+  const { pin, context } = sandboxInputs(dockerfileDir, platform, readFile);
   const usable = async () => {
     const inspect = await run([
       'image',
@@ -234,6 +221,7 @@ export async function ensureSandboxImage({
       SANDBOX_IMAGE_FORMAT,
       tag,
     ]);
+    signal?.throwIfAborted();
     return (
       inspect.exitCode === 0 &&
       sandboxImageReuse(
@@ -244,62 +232,77 @@ export async function ensureSandboxImage({
       ) !== null
     );
   };
-  if (await usable()) return { tag, source: 'present', removed: [] };
-  if (pin && !pullDisabled(env)) {
-    await before?.('pull');
-    const failure = await pull(pin, tag, platform, run, signal, usable);
-    if (failure === null)
-      return {
-        tag,
-        source: 'pulled',
-        removed: await removeOlderImages(version, run),
-      };
-    notice(
-      `Couldn't pull the sandbox image from ghcr.io: ${failure}. Building it here instead.`,
-    );
-  }
-  await before?.('build');
-  const dir = mkdtempSync(join(tmpdir(), 'agentpicks-sandbox-image-'));
+  let step: DockerStep = 'inspect';
+  let fallback = '';
   try {
-    writeSandboxImageContext(dir, context);
-    const env = await builderEnv(run);
-    const { exitCode: code, output } = await build(
-      [
-        'build',
-        '--platform',
-        platform,
-        '--label',
-        `${DOCKER_SANDBOX_LABEL}=image`,
-        '--label',
-        `${DOCKER_SANDBOX_LABEL}.version=${version}`,
-        '--label',
-        `${RECIPE_LABEL}=${context.recipe}`,
-        '--tag',
-        tag,
-        dir,
-      ],
-      { stream: verbose, signal, ...(env ? { env } : {}) },
-    );
     signal?.throwIfAborted();
-    if (code !== 0)
-      throw new Error(
-        `Building the sandbox image ${tag} failed (docker build exit ${code})${buildFailure(verbose, output)}`,
-      );
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
+    if (await usable()) return { tag, source: 'present', removed: [] };
+    let source: 'pulled' | 'built' = 'built';
+    if (pin && !pullDisabled(env)) {
+      step = 'setup';
+      await before?.('pull');
+      signal?.throwIfAborted();
+      const failure = await pull(pin, tag, platform, run, signal, usable);
+      if (failure === null) source = 'pulled';
+      else {
+        notice(`${pullProblems[failure]} Trying a local build.`);
+        fallback = ` ${pullProblems[failure]} To check the pinned image, run ${pullCommand(pin, platform)}`;
+      }
+    }
+    if (source === 'built') {
+      signal?.throwIfAborted();
+      step = 'setup';
+      await before?.('build');
+      signal?.throwIfAborted();
+      step = 'build';
+      await buildLocal();
+      step = 'verify';
+      if (!(await usable())) throw new DockerSetupError('verify');
+    }
+    step = 'cleanup';
+    const removed = await removeOlderImages(version, run);
+    signal?.throwIfAborted();
+    return { tag, source, removed };
+  } catch (error) {
+    signal?.throwIfAborted();
+    const failure = dockerFailure(error, step);
+    if (!fallback || (failure.step !== 'build' && failure.step !== 'verify'))
+      throw failure;
+    throw new DockerSetupError(failure.step, fallback);
   }
-  if (!(await usable())) throw new Error(remoteBuilderMessage(tag, platform));
-  return {
-    tag,
-    source: 'built',
-    removed: await removeOlderImages(version, run),
-  };
+
+  async function buildLocal() {
+    const dir = mkdtempSync(join(tmpdir(), 'agentpicks-sandbox-image-'));
+    try {
+      writeSandboxImageContext(dir, context);
+      const env = await builderEnv(run);
+      signal?.throwIfAborted();
+      const { exitCode: code } = await build(
+        [
+          'build',
+          '--platform',
+          platform,
+          '--label',
+          `${DOCKER_SANDBOX_LABEL}=image`,
+          '--label',
+          `${DOCKER_SANDBOX_LABEL}.version=${version}`,
+          '--label',
+          `${RECIPE_LABEL}=${context.recipe}`,
+          '--tag',
+          tag,
+          dir,
+        ],
+        { signal, ...(env ? { env } : {}) },
+      );
+      signal?.throwIfAborted();
+      if (code !== 0) throw new DockerSetupError('build');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 }
 
-/**
- * Pulls `pin` for `platform` and tags it `tag`; null once the tag passes `usable`, else why not, as one line. Docker's
- * own words are its first error line. Nothing is tagged once `signal` has aborted, which throws.
- */
+/** An interrupted pull must never tag or fall back to a build. */
 async function pull(
   pin: PinnedImage,
   tag: string,
@@ -307,15 +310,22 @@ async function pull(
   run: DockerRun,
   signal: AbortSignal | undefined,
   usable: () => Promise<boolean>,
-): Promise<string | null> {
-  const pulled = await run(['pull', '--platform', platform, pin.ref], {
-    signal,
-  });
-  signal?.throwIfAborted();
-  if (pulled.exitCode !== 0) return firstErrorLine(pulled);
-  const tagged = await run(['tag', pin.ref, tag]);
-  if (tagged.exitCode !== 0) return firstErrorLine(tagged);
-  return (await usable())
-    ? null
-    : `Docker has no ${pin.ref} for ${platform} after the pull`;
+): Promise<PullFailure | null> {
+  let step: PullFailure = 'pull';
+  try {
+    const pulled = await run(['pull', '--platform', platform, pin.ref], {
+      signal,
+    });
+    signal?.throwIfAborted();
+    if (pulled.exitCode !== 0) return step;
+    step = 'tag';
+    const tagged = await run(['tag', pin.ref, tag]);
+    signal?.throwIfAborted();
+    if (tagged.exitCode !== 0) return step;
+    step = 'verify';
+    return (await usable()) ? null : step;
+  } catch {
+    signal?.throwIfAborted();
+    return step;
+  }
 }

@@ -42,6 +42,7 @@ import {
   runsAtOnceMemory,
 } from './docker-capacity';
 import { assertDockerDiskFree } from './docker-disk';
+import { dockerFailure } from './docker-setup';
 import {
   BundleError,
   RepositoryRemoteError,
@@ -206,7 +207,7 @@ export function templateSetupStep(
  * Runs each test with each agent, `runs` times, uploading each bundle unless the plan says not to.
  * `kept`, given, is the line that says where the bundles stay in place of the default; `chose`, the line after the
  * tests that says which stack and agent a `--from` run chose. Guided try confirms the plan before starting.
- * `verbose` streams the transcript and image build output, or prints the saved transcript in CI.
+ * `verbose` streams the transcript, or prints the saved transcript in CI.
  * `signedOut` explains why bundles stay local. `report` tracks runs, writes and uploads for --json.
  */
 export async function runPlan(
@@ -246,8 +247,14 @@ export async function runPlan(
     credentials: resolveCredentials(agentPlan, ctx.io),
   }));
   const dockerAccess = docker(ctx);
-  const dockerVersion = await dockerAccess.version();
-  const platform = await dockerAccess.platform();
+  const checkDockerVersion = () =>
+    dockerAccess.version().catch((error) => {
+      throw dockerFailure(error, 'version');
+    });
+  const dockerVersion = await checkDockerVersion();
+  const platform = await dockerAccess.platform().catch((error) => {
+    throw dockerFailure(error, 'platform');
+  });
   for (const test of plan.tests) assertStackRuns(test.environment, platform);
   if (repository) assertRepositoryRuns(repository.install, platform);
   const outDir = resolve(ctx.cwd, plan.out);
@@ -268,7 +275,9 @@ export async function runPlan(
   const pending = plan.concurrency === undefined && atOnce > 1;
 
   report?.start(outDir, total, Boolean(target));
-  ctx.out(`agentpicks ${RUNNER.version}, Docker ${dockerVersion}`);
+  ctx.out(
+    `agentpicks ${RUNNER.version}${guided ? '' : `, Docker ${dockerVersion}`}`,
+  );
   for (const { agent } of agentPlans) {
     const model =
       guided && agent.model === 'default'
@@ -335,9 +344,8 @@ export async function runPlan(
   // Session labels let an interrupt find containers and networks outside the tracked runs.
   const session = randomUUID();
   const builds = new AbortController();
-  // CI logs keep what is printed, so they get no live agent text and no streamed Docker output.
+  // CI logs keep what is printed, so they get no live agent text.
   const ci = inCi(ctx.io.env);
-  const streamBuilds = verbose && !ci;
   // Each run's sandboxes, once the sandbox image they build on is ready; an interrupt removes the ones made so far.
   const tracked: ReturnType<typeof trackSandboxes>[] = [];
   // Every line a run writes; one at a time, each run's stages on one status line on a terminal, cleared before the
@@ -398,17 +406,13 @@ export async function runPlan(
           ...(dockerAccess.run ? { run: dockerAccess.run } : {}),
         });
         await halted();
-        // Docker's pull output is never shown. A streaming build's is the progress, on stderr, where a status line
-        // would garble it.
         if (step === 'pull') progress.stage('Pulling the sandbox image');
-        else if (streamBuilds) progress.stop();
         else progress.stage('Building the sandbox image');
       },
       notice: (line) => {
         progress.stop();
-        ctx.out(line);
+        ctx.err(line);
       },
-      verbose: streamBuilds,
       signal: builds.signal,
       // Stopped by an interrupt, the pull's or build's failure is the interrupt's, which exits on its own.
     }).catch(async (error) => {
@@ -443,8 +447,7 @@ export async function runPlan(
       await assertDockerCapacity({ concurrency, ...capacity });
       await halted();
     }
-    // One image build per agent and version, shared by all of its runs. Several runs at a time, Docker's build output
-    // isn't streamed, since it would go around the renderer.
+    // One image build per agent and version, shared by all of its runs.
     const images = new Map<string, ReturnType<typeof agentImageProvider>>();
     const sandboxes = ({ agent }: AgentPlan, stage: RunProgress['stage']) => {
       const key = `${agent.kind}\0${agent.sandboxVersion}`;
@@ -456,9 +459,7 @@ export async function runPlan(
           agent,
           platform,
           run: dockerAccess.run,
-          build: dockerAccess.build,
           signal: builds.signal,
-          verbose: streamBuilds && atOnce === 1,
           provider: (tag) =>
             dockerAccess.provider(tag, { [SESSION_LABEL]: session }),
         });
@@ -554,7 +555,7 @@ export async function runPlan(
             rateLimited ||= hitRateLimit(outcome.agentError);
             // A run that wrote no bundle may mean Docker has gone: if so, its error ends the invocation once the
             // other runs settle, and no further run starts.
-            if (atOnce > 1) await dockerAccess.version();
+            if (atOnce > 1) await checkDockerVersion();
             return;
           }
           written++;

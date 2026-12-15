@@ -4,21 +4,33 @@
  * pinned agent tools are in place, and the version is checked before the run goes on. An npm
  * agent's version comes from npm; a binary agent's is the vendor build the host checked first.
  */
+import { opencodePackages } from '@devtune/agentpicks/opencode-packages';
+
 import { shellQuote } from '../assets/script';
 import type { AgentKind } from './agent-kind';
 import { ANTIGRAVITY_LOCK } from './antigravity-lock';
 import { MUSE_CODE_LOCK } from './muse-code-lock';
+import { OPENCODE_VERSION, opencodePreseed } from './opencode';
 
 /** Each agent CLI's npm package and the command it installs; the binary agents have no npm release. */
 export const AGENT_NPM_PACKAGES = {
   claude_code: { package: '@anthropic-ai/claude-code', bin: 'claude' },
   codex: { package: '@openai/codex', bin: 'codex' },
-  opencode: { package: 'opencode-ai', bin: 'opencode' },
+  opencode: {
+    package: opencodePackages(OPENCODE_VERSION).cli,
+    bin: 'opencode',
+  },
   pi: { package: '@earendil-works/pi-coding-agent', bin: 'pi' },
 } satisfies Partial<Record<AgentKind, { package: string; bin: string }>>;
 
 /** An agent with an npm release, whose versions npm installs. */
 export type VersionedAgent = keyof typeof AGENT_NPM_PACKAGES;
+
+export function agentNpmPackage(agent: VersionedAgent, version: string) {
+  return agent === 'opencode'
+    ? opencodePackages(version).cli
+    : AGENT_NPM_PACKAGES[agent].package;
+}
 
 /**
  * Each agent shipped as a vendor binary: its name, command, the version this release pins, and the file a
@@ -104,14 +116,19 @@ export function agentVersionInstallScript(
   if (!AGENT_VERSION.test(version))
     throw new Error(`${version} is not an agent version`);
   if (isBinaryAgent(agent)) return binaryInstallScript(agent, version);
-  const { package: name, bin } = AGENT_NPM_PACKAGES[agent];
-  const spec = shellQuote(`${name}@${version}`);
+  const { bin } = AGENT_NPM_PACKAGES[agent];
+  const name = agentNpmPackage(agent, version);
+  const cli = shellQuote(`${name}@${version}`);
+  const spec =
+    agent === 'opencode'
+      ? `--save-exact ${cli} ${shellQuote(`${opencodePackages(version).plugin}@${version}`)}`
+      : cli;
   return `# Installs ${name} ${version} over the pinned agent CLI.
 mkdir -p $S/agent-version
 echo '{"private":true}' > $S/agent-version/package.json
 (cd $S/agent-version && npm install --no-audit --no-fund ${spec} >/dev/null)
 ln -sf $S/agent-version/node_modules/.bin/${bin} $S/node/bin/${bin}
-${versionCheck(bin, version)}`;
+${agent === 'opencode' ? opencodePreseed('agent-version', version) : ''}${versionCheck(bin, version)}`;
 }
 
 function binaryInstallScript(agent: BinaryAgent, version: string): string {

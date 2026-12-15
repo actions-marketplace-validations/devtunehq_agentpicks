@@ -1,7 +1,7 @@
 /**
  * ABOUTME: Verifies `agentpicks run` and `upload` terminal/non-TTY/CI/`--verbose`/`--json` output,
  * `.gitignore`, EPIPE safety, live step redaction, GitHub Actions workflow-command neutralisation,
- * sandbox image build streaming/errors, Docker free-space probing, and custom endpoint reachability.
+ * image build diagnostics, Docker free-space probing, and custom endpoint reachability.
  */
 import { spawnSync } from 'node:child_process';
 import {
@@ -183,22 +183,6 @@ function context({
 
 const fromFirstRun = (events: string[]) =>
   events.slice(events.indexOf('Run 1 of 1'));
-const buildingDocker = (exitCode = 0, output = '') => {
-  const image = fakeImageDocker('linux/amd64');
-  const streams: (boolean | undefined)[] = [];
-  return {
-    streams,
-    docker: {
-      run: image.run,
-      build: async (args: string[], opts?: { stream?: boolean }) => (
-        streams.push(opts?.stream),
-        exitCode === 0
-          ? image.build(args)
-          : { exitCode, output: opts?.stream ? '' : output }
-      ),
-    },
-  };
-};
 const emptyDocker = (
   freeBytes: number,
   { stored = false, onProbe = () => {} } = {},
@@ -228,6 +212,56 @@ const probeSteps = (calls: string[][]) =>
   calls.flatMap((a) =>
     a[0] === 'run' ? [`df ${a[3]}`] : a[0] === 'build' ? ['build'] : [],
   );
+
+it.each([
+  { mode: 'terminal', flags: [], status: true, exitCode: 17 },
+  { mode: 'verbose', flags: ['--verbose'], status: true, exitCode: 0 },
+  { mode: 'CI', flags: ['--verbose'], ci: 'CI', exitCode: -1 },
+  { mode: 'JSON', flags: ['--json', '--verbose'], exitCode: 17 },
+  {
+    mode: 'Actions',
+    flags: ['--json', '--verbose'],
+    ci: 'GITHUB_ACTIONS',
+    exitCode: 17,
+  },
+])(
+  'keeps agent build diagnostics out of $mode output',
+  async ({ flags, status, ci, exitCode }) => {
+    const image = fakeImageDocker('linux/amd64');
+    const stdout = 'private-stdout-marker';
+    const stderr = '::warning::private-stderr-marker';
+    const { ctx, events, create } = context({
+      status,
+      env: ci ? { [ci]: 'true' } : {},
+      docker: {
+        build: image.build,
+        run: async (args) => {
+          if (args[0] !== 'build') return image.run(args);
+          if (exitCode === 0) await image.run(args);
+          return { exitCode, stdout, stderr };
+        },
+      },
+    });
+    const code = await main([...RUN, ...flags], ctx);
+    const output = events.join('\n');
+    expect(output).not.toMatch(/private-(stdout|stderr)-marker/);
+    expect(code).toBe(exitCode === 0 ? 0 : 1);
+    expect(output).toContain('Installing Claude Code 2.1.335');
+    if (exitCode !== 0) {
+      expect(create).not.toHaveBeenCalled();
+      expect(output).toContain('Failed at installing Claude Code 2.1.335');
+      expect(output).toContain(
+        exitCode === -1 ? '600 s' : 'docker build exit 17',
+      );
+    }
+    if (flags.includes('--json')) {
+      const lines = events.filter((line) => !line.startsWith('error: '));
+      expect(lines.map((line) => JSON.parse(line))).toMatchObject([
+        { total: 1, written: 0, runs: [] },
+      ]);
+    }
+  },
+);
 
 it('prints summary, strips control chars, survives EPIPE, manages default .gitignore, and streams TTY/non-TTY/--verbose', async () => {
   const { ctx, events } = context();
@@ -404,37 +438,35 @@ it('redacts secrets, neutralises GitHub Actions commands, handles image build/di
   ).toBe(false);
   vi.useRealTimers();
 
-  // Image build streaming, disk probe, SIGINT, upload, --json summary
-  const quiet = buildingDocker();
-  expect(await main(RUN, context({ docker: quiet.docker }).ctx)).toBe(0);
-  expect(quiet.streams).toEqual([false]);
-  const loud = buildingDocker();
-  expect(
-    await main([...RUN, '--verbose'], context({ docker: loud.docker }).ctx),
-  ).toBe(0);
-  expect(loud.streams).toEqual([true, true]);
-  const ciBuild = buildingDocker();
-  expect(
-    await main(
-      [...RUN, '--verbose'],
-      context({ docker: ciBuild.docker, env: { CI: 'true' } }).ctx,
-    ),
-  ).toBe(0);
-  expect(ciBuild.streams).toEqual([false]);
-  expect(
-    await main(
-      RUN,
-      context({ docker: buildingDocker(1, 'boom\n').docker }).ctx,
-    ),
-  ).toBe(1);
+  const failed = context({
+    docker: {
+      ...fakeImageDocker('linux/amd64'),
+      build: async () => ({ exitCode: 1, output: 'private builder output' }),
+    },
+  });
+  expect(await main([...RUN, '--json', '--verbose'], failed.ctx)).toBe(1);
+  const stdout = failed.events.filter((line) => !line.startsWith('error: '));
+  expect(stdout.map((line) => JSON.parse(line))).toMatchObject([
+    { written: 0, runs: [] },
+  ]);
+  expect(failed.events.join()).not.toContain('private builder output');
+  expect(failed.events.at(-1)).toContain('docker build');
+  expect(failed.create).not.toHaveBeenCalled();
 
-  const full = emptyDocker(3e9, { stored: true });
-  expect(
-    await main(
-      RUN,
-      context({ docker: full.docker, env: { npm_command: 'exec' } }).ctx,
-    ),
-  ).toBe(1);
+  const full = emptyDocker(12.34e9, { stored: true });
+  const preflight = context({
+    docker: full.docker,
+    env: { npm_command: 'exec' },
+    files: {
+      [join(DOCKERFILE_DIR, 'images.json')]: JSON.stringify({
+        sandbox: `ghcr.io/devtunehq/agentpicks-sandbox@sha256:${hex64('a')}`,
+      }),
+    },
+  });
+  expect(await main(RUN, preflight.ctx)).toBe(1);
+  expect(preflight.events.at(-1)).toMatch(
+    /12\.3 GB free.*20 GB.*npx @devtune\/agentpicks cleanup/,
+  );
   expect(probeSteps(full.calls)).toEqual(['df never']);
   expect(full.calls.at(-1)).toContain(BASE_IMAGE);
   const roomy = emptyDocker(50e9, { stored: true });

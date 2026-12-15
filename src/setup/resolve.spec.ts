@@ -317,6 +317,22 @@ describe('resolveSetup', () => {
         },
       ],
     });
+    expect(
+      resolveSetup('payments', {
+        job: 'Add feature flags',
+        requests: { add: 'Add feature flags to this app.' },
+        tools: FLAGS,
+        stacks: ['nextjs'],
+      }),
+    ).toEqual({
+      problems: [
+        {
+          field: '(file)',
+          message:
+            "A job of your own can't share its name with the built-in common job payments. Rename the file.",
+        },
+      ],
+    });
   });
 
   it('matches published JSON schema, docs examples, version notes, check.files rules, finish_line compat, and gitRoot', () => {

@@ -23,15 +23,23 @@ export function fakeHost({
   commands = {},
   env = {},
   platform = 'linux',
+  fetch = async (input, init) => {
+    const url = new URL(String(input));
+    if (url.hostname === 'registry.npmjs.org')
+      return Response.json({ version: url.pathname.split('/').at(-1) });
+    return globalThis.fetch(input, init);
+  },
 }: {
   files?: Record<string, string>;
   /** Command name to its `--version` output. */
   commands?: Record<string, string>;
   env?: Record<string, string>;
   platform?: NodeJS.Platform;
+  fetch?: typeof globalThis.fetch;
 } = {}): HostIo {
   return {
     env,
+    fetch,
     home: FAKE_HOME,
     platform,
     arch: 'x64',

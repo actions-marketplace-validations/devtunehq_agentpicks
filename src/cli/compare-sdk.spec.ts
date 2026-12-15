@@ -1,5 +1,5 @@
 /** ABOUTME: The comparison refuses incompatible pins and archives, and reports only verified, matched checks. */
-import { copyFileSync, readFileSync } from 'node:fs';
+import { copyFileSync, readFileSync, renameSync } from 'node:fs';
 
 import { beforeEach, expect, it, vi } from 'vitest';
 
@@ -11,10 +11,12 @@ import {
   DockerRequiredError,
 } from '../sandbox/docker';
 import { UnsupportedArchitectureError } from '../sandbox/platform';
+import { FAKE_DOCKER_DIR, fakeHost } from './fake-host';
 import { main } from './main';
 import {
   createCliContext,
   fakeSandboxProvider,
+  TEST_DIGEST,
 } from './test-utils/cli-harness';
 import { args, check, sdkFixture } from './test-utils/sdk-fixture';
 
@@ -33,6 +35,110 @@ async function compare(...other: string[]) {
   return { code, ...JSON.parse(ctx.lines[0]!), destroyed: sandbox.destroyed() };
 }
 
+it('sends a missing check to stderr in plain mode and preserves the JSON reason', async () => {
+  renameSync(tmp.path('check.mjs'), tmp.path('other.mjs'));
+  const plain = createCliContext({ cwd: tmp.dir() });
+  const command = [...args.filter((arg) => arg !== '--json'), ...candidate];
+  expect(await main(command, plain)).toBe(2);
+  expect(plain.lines).toEqual([]);
+  const reason = `Expected a readable, nonempty file of at most 1000000 bytes at ${tmp.path('check.mjs')}`;
+  expect(plain.errors).toEqual(['Unmeasured: check: ' + reason]);
+  expect(await compare(...candidate)).toMatchObject({
+    code: 2,
+    passed: null,
+    rows: [],
+    unmeasured: 'check — ' + reason,
+  });
+});
+
+it('reports a cold pull and build failure safely, then measures the same inputs on retry', async () => {
+  tmp.pack('snapshot');
+  const ref = `ghcr.io/devtunehq/agentpicks-sandbox@${TEST_DIGEST}`;
+  const ctx = createCliContext({
+    cwd: tmp.dir(),
+    provider: fakeSandboxProvider().provider,
+    io: fakeHost({
+      files: {
+        [`${FAKE_DOCKER_DIR}/images.json`]: JSON.stringify({ sandbox: ref }),
+      },
+    }),
+  });
+  const docker = ctx.docker!;
+  const run = docker.run!;
+  const build = docker.build!;
+  docker.run = async (cmd) =>
+    cmd[0] === 'pull'
+      ? { exitCode: 1, stdout: '', stderr: 'private registry output' }
+      : run(cmd);
+  docker.build = async () => ({
+    exitCode: 1,
+    output: 'private builder output',
+  });
+  const command = [...args, ...candidate];
+  expect(await main(command, ctx)).toBe(2);
+  expect(JSON.parse(ctx.lines[0]!)).toMatchObject({
+    rows: [],
+    passed: null,
+    unmeasured: expect.stringContaining('docker build'),
+  });
+  expect(ctx.errors.join()).toContain(
+    `docker pull --platform linux/amd64 ${ref}`,
+  );
+  expect([...ctx.lines, ...ctx.errors].join()).not.toContain('private');
+  expect(ctx.labels).toEqual([]);
+
+  docker.build = build;
+  vi.spyOn(checks, 'checkSdk').mockResolvedValue({
+    image: 'same',
+    passed: true,
+  });
+  expect(await main(command, ctx)).toBe(0);
+  expect(JSON.parse(ctx.lines[1]!)).toMatchObject({
+    passed: true,
+    rows: [{ arm: 'baseline' }, { arm: 'candidate' }],
+  });
+});
+
+it('keeps an unknown image inspection failure on stderr in plain mode', async () => {
+  tmp.pack('snapshot');
+  const ctx = createCliContext({
+    cwd: tmp.dir(),
+    provider: fakeSandboxProvider().provider,
+  });
+  ctx.docker!.run = async () => {
+    throw new Error('private Docker endpoint');
+  };
+  expect(
+    await main([...args.filter((arg) => arg !== '--json'), ...candidate], ctx),
+  ).toBe(2);
+  expect(ctx.lines).toEqual([]);
+  expect(ctx.errors).toEqual([
+    expect.stringMatching(
+      /^Unmeasured: Docker sandbox image: .*docker version/,
+    ),
+  ]);
+  expect(ctx.errors.join()).not.toContain('private');
+});
+
+it('keeps cancellation separate from a failed image build', async () => {
+  tmp.pack('snapshot');
+  const ctx = createCliContext({
+    cwd: tmp.dir(),
+    provider: fakeSandboxProvider().provider,
+  });
+  ctx.docker!.build = async () => {
+    process.emit('SIGINT');
+    throw new Error('private Docker endpoint');
+  };
+  expect(await main([...args, ...candidate], ctx)).toBe(130);
+  expect(ctx.errors).toEqual([]);
+  expect(JSON.parse(ctx.lines[0]!)).toMatchObject({
+    passed: null,
+    rows: [],
+    unmeasured: 'Cancelled',
+  });
+});
+
 it('never silently drops an explicitly requested candidate in CI', async () => {
   const ctx = createCliContext({ cwd: tmp.dir() });
   expect(await main([...args, '--release', 'next', '--candidate='], ctx)).toBe(
@@ -41,18 +147,20 @@ it('never silently drops an explicitly requested candidate in CI', async () => {
 });
 
 it.each([
-  ['version', DockerRequiredError, 'daemon'],
-  ['platform', UnsupportedArchitectureError, 'arm64'],
-  ['create', DockerDiskSpaceError, 'disk'],
-  ['create', DockerAddressPoolError, 'network'],
+  ['version', new DockerRequiredError('raw host output'), 'daemon'],
+  ['platform', new UnsupportedArchitectureError('raw host output'), 'arm64'],
+  ['platform', new Error('raw host output'), 'docker info'],
+  ['create', new Error('raw host output'), 'docker version'],
+  ['create', new DockerDiskSpaceError(12e9, 20e9, {}), '12 GB free'],
+  ['create', new DockerAddressPoolError('raw host output'), 'network'],
 ] as const)(
   'explains %s failures from %s without printing Docker output',
-  async (step, Failure, topic) => {
+  async (step, failure, topic) => {
     tmp.pack('snapshot');
     const { provider } = fakeSandboxProvider();
     const ctx = createCliContext({ cwd: tmp.dir(), provider });
     const fail = async () => {
-      throw new Failure('raw host output');
+      throw failure;
     };
     if (step === 'create') provider.create = fail;
     else ctx.docker![step] = fail;
@@ -62,7 +170,8 @@ it.each([
       passed: null,
       unmeasured: expect.stringContaining(topic),
     });
-    expect(ctx.errors.join()).toContain(topic);
+    expect(report.unmeasured).toContain(' — ');
+    expect(ctx.errors).toEqual([report.unmeasured.replace(' — ', ': ')]);
     expect([...ctx.lines, ...ctx.errors].join()).not.toContain(
       'raw host output',
     );

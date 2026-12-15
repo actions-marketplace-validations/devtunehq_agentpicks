@@ -110,8 +110,8 @@ export function runRenderer(
       // The row's label already names the agent and the stack.
       const progress: RunProgress = {
         ...shown,
-        stage: (label, options) =>
-          shown.stage(typeof label === 'string' ? label : label.row, options),
+        stage: (label) =>
+          shown.stage(typeof label === 'string' ? label : label.row),
       };
       return {
         out: (line) => {

@@ -358,11 +358,12 @@ describe('agentpicks run --concurrency', () => {
         ...dm.docker,
         version: async () => {
           if (versions++ === 0) return dm.docker.version();
-          throw new DockerRequiredError('Docker daemon unreachable');
+          throw new DockerRequiredError('private-daemon-marker');
         },
       };
       expect(await main(run(4, 2), dm.ctx)).toBe(1);
-      expect(dm.events.at(-1)).toBe('error: Docker daemon unreachable');
+      expect(dm.events.at(-1)).toContain('docker version');
+      expect(dm.events.join('\n')).not.toContain('private-daemon-marker');
       expect(dm.events.join('\n')).not.toContain('Run 3 of 4');
     }
 

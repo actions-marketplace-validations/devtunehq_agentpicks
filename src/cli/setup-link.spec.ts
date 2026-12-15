@@ -52,6 +52,7 @@ import {
   TEST_KEY,
   gitRepoFixture,
 } from './test-utils/cli-harness';
+import { reviewedJob } from './test-utils/reviewed-job';
 
 const JOB_ID = '1a000000-0000-4000-8000-000000000001';
 const COPY_ID = '1a000000-0000-4000-8000-000000000002';
@@ -235,6 +236,23 @@ describe('signed-out and pull', () => {
     } finally {
       rmSync(outside, { recursive: true, force: true });
     }
+  });
+
+  it('pulls and validates the reviewed docs job with its edited Use and hosted requests intact', async () => {
+    const name = 'add-appointment-reminders';
+    mockGet([reviewedJob]);
+    const pulled = await cli(['pull', name]);
+    expect(pulled.code, pulled.errors.join('\n')).toBe(0);
+    const validated = await cli(['validate', name]);
+    expect(validated.code, validated.errors.join('\n')).toBe(0);
+    const { improve: _absent, ...requests } = reviewedJob.requests;
+    expect(readYaml(name)).toMatchObject({
+      id: reviewedJob.id,
+      requests,
+      stacks: ['nextjs'],
+      agents: ['codex'],
+      tools: { own: { signals: { packages: { npm: ['@lantern/messages'] } } } },
+    });
   });
 
   it('pulls valid linked files, handles sync/remote/local/--force states, and refuses conflicts/orphans', async () => {

@@ -116,6 +116,7 @@ describe('agentpicks try', () => {
     const quickstart = await invoke(['run', '--from', 'error-tracking']);
     expect(tried.code).toBe(0);
     expect(quickstart.code).toBe(0);
+    expect(quickstart.output).toContain('agentpicks <version>, Docker 29.9.2');
     // Its lines name the command typed: try, where run --from says --from.
     const kept = 'on this machine and uploads nothing.';
     expect(tried.output).toContain(`agentpicks try runs a common job ${kept}`);
@@ -142,8 +143,9 @@ describe('agentpicks try', () => {
         ['try', 'payments', 'ci'],
         "Unexpected argument 'ci'. agentpicks try takes one common job; to run a job, agentpicks run <job>.",
       ],
+      [['try', '--from', 'payments'], 'agentpicks try payments.'],
       [
-        ['try', '--from', 'ci'],
+        ['try', '--from', 'bogus'],
         'agentpicks try takes the common job without --from: agentpicks try <common job>.',
       ],
       [
@@ -221,6 +223,7 @@ describe('agentpicks try --guided', () => {
       },
     ]);
     const [row] = rows;
+    expect(m.previews[1]?.match(/Docker 29\.9\.2/g)).toHaveLength(1);
     expect(m.previews[1]).toContain('provider default');
     expect(m.previews[1]).toContain('ANTHROPIC_API_KEY');
     expect(m.events.join('\n')).not.toContain(KEY);
@@ -270,6 +273,34 @@ describe('agentpicks try --guided', () => {
     expect(await m.run()).toBe(0);
     expect(m.previews[2]).toContain('sonnet');
     expect(m.calls).toEqual([]);
+    expect(m.created()).toBe(0);
+    expect(existsSync(join(cwd, DEFAULT_OUT_DIR))).toBe(false);
+  });
+
+  it('explains a bad image pin before confirmation and rechecks the package on retry', async () => {
+    const m = guidedMachine([payments, payments, 'yes']);
+    const read = m.ctx.io.readFile;
+    m.ctx.io.readFile = (file) =>
+      file.endsWith('/images.json') ? 'private invalid pin' : read(file);
+    expect(await m.run()).toBe(1);
+    expect(m.events.join()).toContain('@devtune/agentpicks');
+    expect(m.events.join()).not.toContain('private');
+    expect(m.previews).toHaveLength(1);
+    expect(m.calls).toEqual([]);
+    m.ctx.io.readFile = read;
+    expect(await m.run()).toBe(0);
+    expect(bundles()).toHaveLength(1);
+  });
+
+  it('uses the cached base to measure a disk doctor could not read, only after confirmation', async () => {
+    const m = guidedMachine([payments, '', payments, 'yes'], {
+      free: '9000000000',
+    });
+    m.ctx.doctorHost!.freeBytes = () => null;
+    expect(await m.run()).toBe(0);
+    expect(m.calls).toEqual([]);
+    expect(await m.run()).toBe(1);
+    expect(m.events.at(-1)).toMatch(/9 GB free.*20 GB.*agentpicks cleanup/);
     expect(m.created()).toBe(0);
     expect(existsSync(join(cwd, DEFAULT_OUT_DIR))).toBe(false);
   });

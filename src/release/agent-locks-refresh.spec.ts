@@ -47,8 +47,8 @@ const LATEST = {
 };
 const NPM: Record<string, string> = {
   ...LATEST,
-  'opencode-ai': '9.1.0',
-  '@opencode-ai/plugin': '9.1.0',
+  '@opencode/cli': '9.1.0',
+  '@opencode/plugin': '9.1.0',
   '@earendil-works/pi-coding-agent': '9.2.0',
 };
 const AGY = '9.3.0';
@@ -103,23 +103,23 @@ const opencodeLockfile = (version: string, plugin = version) =>
         '': {
           name: 'agent-picks-opencode',
           dependencies: {
-            '@opencode-ai/plugin': plugin,
-            'opencode-ai': version,
+            '@opencode/plugin': plugin,
+            '@opencode/cli': version,
           },
         },
-        'node_modules/@opencode-ai/plugin': {
+        'node_modules/@opencode/plugin': {
           version: plugin,
           integrity: 'sha512-plugin==',
         },
-        'node_modules/opencode-ai': {
+        'node_modules/@opencode/cli': {
           version,
           integrity: 'sha512-cli==',
         },
-        'node_modules/opencode-linux-x64-baseline': {
+        'node_modules/@opencode/cli-linux-x64-baseline': {
           version,
           integrity: 'sha512-baseline==',
         },
-        'node_modules/opencode-linux-arm64': {
+        'node_modules/@opencode/cli-linux-arm64': {
           version,
           integrity: 'sha512-arm64==',
         },
@@ -143,9 +143,17 @@ function sources(with_: Partial<ReleaseSources> = {}) {
       if (!(url in answers)) throw new Error(`no stub for ${url}`);
       return answers[url];
     },
+    npmMetadata: (pkg) => {
+      const latest = stub.npmLatest(pkg);
+      return {
+        'dist-tags': { latest },
+        time: { [latest]: '2026-01-01T00:00:00Z' },
+        versions: { [latest]: {} },
+      };
+    },
     npmLockfile: (packageJson) => {
       locked.push(packageJson);
-      return opencodeLockfile(NPM['opencode-ai']!);
+      return opencodeLockfile(NPM['@opencode/cli']!);
     },
     ...with_,
   };
@@ -258,7 +266,7 @@ describe('agent-locks:refresh', () => {
     expect(lines).toEqual([
       `@anthropic-ai/claude-code: ${from['@anthropic-ai/claude-code']} to 9.0.1`,
       `@openai/codex: ${from['@openai/codex']} to 9.0.2`,
-      `opencode-ai: ${OPENCODE_VERSION} to 9.1.0`,
+      `@opencode/cli: ${OPENCODE_VERSION} to 9.1.0`,
       `@earendil-works/pi-coding-agent: ${PI_VERSION} to 9.2.0`,
       `Antigravity CLI: ${ANTIGRAVITY_LOCK.version} to ${AGY}`,
       `Muse Code: ${MUSE_CODE_LOCK.version} to ${MUSE}`,
@@ -277,7 +285,7 @@ describe('agent-locks:refresh', () => {
       "export const OPENCODE_VERSION = '9.1.0';",
     ]);
     const packageJson =
-      '{"name": "agent-picks-opencode", "private": true, "dependencies": {"opencode-ai": "9.1.0", "@opencode-ai/plugin": "9.1.0"}}';
+      '{"name": "agent-picks-opencode", "private": true, "dependencies": {"@opencode/cli": "9.1.0", "@opencode/plugin": "9.1.0"}}';
     expect(locked).toEqual([packageJson]);
     expect(opencodeLockTexts(after('opencodeLock'))).toEqual([
       packageJson,
@@ -309,6 +317,28 @@ describe('agent-locks:refresh', () => {
     ]);
   });
 
+  it('pins the newest pair old enough even if the latest plugin just shipped', () => {
+    const { stub, locked } = sources({
+      npmMetadata: (pkg) => ({
+        'dist-tags': { latest: '9.2.0' },
+        time: {
+          '9.2.0':
+            pkg === '@opencode/plugin'
+              ? new Date().toISOString()
+              : '2025-12-01T00:00:00Z',
+          '9.0.0': '2025-10-01T00:00:00Z',
+          '9.1.0': '2025-11-01T00:00:00Z',
+        },
+        versions: { '9.2.0': {}, '9.0.0': {}, '9.1.0': {} },
+      }),
+    });
+    main([], stub, copies());
+    expect(JSON.parse(locked[0]!).dependencies).toEqual({
+      '@opencode/cli': '9.1.0',
+      '@opencode/plugin': '9.1.0',
+    });
+  });
+
   it('with --dry-run, prints every change and writes nothing', () => {
     const paths = copies();
     for (const path of Object.values(paths)) chmodSync(path, 0o444);
@@ -328,8 +358,8 @@ describe('agent-locks:refresh', () => {
       npmLatest: (pkg) =>
         ({
           ...readPins(RECIPE),
-          'opencode-ai': OPENCODE_VERSION,
-          '@opencode-ai/plugin': OPENCODE_VERSION,
+          '@opencode/cli': OPENCODE_VERSION,
+          '@opencode/plugin': OPENCODE_VERSION,
           '@earendil-works/pi-coding-agent': PI_VERSION,
         })[pkg]!,
       json: (url) =>
@@ -364,7 +394,7 @@ describe('agent-locks:refresh', () => {
     });
     const lines = main([], current.stub, paths);
     expect(
-      lines.slice(0, -1).every((line) => line.endsWith(', already the latest')),
+      lines.slice(0, -1).every((line) => line.includes(', already the latest')),
     ).toBe(true);
     expect(lines.at(-1)).toMatch(/ are already up to date\.$/);
     expect(lines.at(-1)).not.toMatch(/Regenerate/);
@@ -427,36 +457,36 @@ describe('agent-locks:refresh', () => {
         /npm gave "latest" as the latest @earendil-works\/pi-coding-agent, which isn't a release version/,
       ],
       [
-        { npmLatest: npm({ 'opencode-ai': '9.1.0-beta.1' }) },
-        /npm gave "9.1.0-beta.1" as the latest opencode-ai/,
+        { npmLatest: npm({ '@opencode/cli': '9.1.0-beta.1' }) },
+        /npm gave "9.1.0-beta.1" as the latest @opencode\/cli/,
       ],
       [
-        { npmLatest: npm({ '@opencode-ai/plugin': '9.1.1' }) },
-        /opencode-ai is 9.1.0 and @opencode-ai\/plugin 9.1.1/,
+        { npmLatest: npm({ '@opencode/plugin': '9.1.1' }) },
+        /@opencode\/cli is 9.1.0 and @opencode\/plugin 9.1.1/,
       ],
       [
         { npmLockfile: () => opencodeLockfile('9.1.0', '9.0.9') },
-        /doesn't depend on @opencode-ai\/plugin 9.1.0/,
+        /doesn't depend on @opencode\/plugin 9.1.0/,
       ],
       [
         {
           npmLockfile: () =>
             opencodeLockfile('9.1.0').replace(
-              'opencode-linux-x64-baseline',
-              'opencode-linux-x64',
+              '@opencode/cli-linux-x64-baseline',
+              '@opencode/cli-linux-x64',
             ),
         },
-        /doesn't lock opencode-linux-x64-baseline 9.1.0/,
+        /doesn't lock @opencode\/cli-linux-x64-baseline 9.1.0/,
       ],
       [
         {
           npmLockfile: () =>
             opencodeLockfile('9.1.0').replace(
-              'opencode-linux-arm64',
-              'opencode-linux-arm64-musl',
+              '@opencode/cli-linux-arm64',
+              '@opencode/cli-linux-arm64-musl',
             ),
         },
-        /doesn't lock opencode-linux-arm64 9.1.0/,
+        /doesn't lock @opencode\/cli-linux-arm64 9.1.0/,
       ],
       [
         { json: json({ release: { tag_name: `v${AGY}` } }) },

@@ -66,8 +66,8 @@ export interface RunArgs {
   /** False with --no-check: skip a use run's success check. */
   check?: false;
   /**
-   * With --verbose: print each step of the agent's transcript as it works, and Docker's output as the sandbox image
-   * builds; in CI, each bundle's transcript once written.
+   * With --verbose: print the live transcript.
+   * In CI print each bundle's transcript once written.
    */
   verbose?: true;
   /** With --json: one JSON summary of the runs on standard output once they end, and every other line on standard error. */
@@ -160,7 +160,7 @@ export function parseTryArgs(
   const invocation = agentpicksInvocation(env);
   if (values.from !== undefined)
     throw new UsageError(
-      `${invocation} try takes the common job without --from: ${invocation} try <common job>.`,
+      `${invocation} try takes the common job without --from: ${invocation} try ${findCategoryRequests(values.from)?.slug ?? '<common job>'}.`,
     );
   if (positionals.length > 1)
     throw new UsageError(
@@ -269,7 +269,10 @@ export function parseRunCommand(
       kind: 'category',
       args: categoryArgs(
         values,
-        ` Or name a job: ${agentpicksInvocation(env)} run <job>.`,
+        ` Or name a job: ${agentpicksInvocation(env)} run <job>.` +
+          (argv.length === 0
+            ? ` For a quick start, run ${agentpicksInvocation(env)} try <common job>.`
+            : ''),
         env,
       ),
     };

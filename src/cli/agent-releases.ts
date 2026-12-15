@@ -7,9 +7,12 @@
  */
 import { z } from 'zod';
 
+import { lockedStarter } from '../assets/locked-starter';
+import type { LockedStarter } from '../locks/locked-files';
 import type { AgentKind } from '../run/agent-kind';
 import {
   AGENT_NPM_PACKAGES,
+  agentNpmPackage,
   AGENT_VERSION,
   BINARY_AGENTS,
   type BinaryAgent,
@@ -22,6 +25,7 @@ import {
 } from '../run/agent-version';
 import { ANTIGRAVITY_LOCK } from '../run/antigravity-lock';
 import { MUSE_CODE_AARCH64_LOCK, MUSE_CODE_LOCK } from '../run/muse-code-lock';
+import { OPENCODE_LOCK } from '../run/opencode-lock';
 import {
   ANTIGRAVITY_RELEASES_API,
   antigravityRelease,
@@ -32,6 +36,7 @@ import {
 } from '../run/vendor-builds.mts';
 import { AgentVersionError } from './errors';
 import type { HostIo } from './host';
+import { SELF_RUN_AGENTS } from './self-run-agents';
 import { transportCode } from './upload';
 
 export type Fetch = typeof globalThis.fetch;
@@ -81,14 +86,14 @@ function checkedSpec(version: string): string {
 }
 
 /**
- * The JSON `url` answers with, or null when it answers 404. `what` names the lookup in a failure, and `fix` says what
- * to do about one.
+ * The JSON `url` answers with. A 404 throws the supplied refusal or returns null for a vendor-specific check.
  */
 async function getJson(
   url: string,
   { fetch = globalThis.fetch, env = {} }: Lookup,
   what: string,
   fix: string,
+  notFound?: string,
 ): Promise<unknown> {
   // GitHub limits unauthenticated requests by address, which CI runners share; no other host gets the token.
   const github = new URL(url).host === 'api.github.com';
@@ -109,6 +114,7 @@ async function getJson(
   }
   if (response.status === 404) {
     await response.body?.cancel();
+    if (notFound) throw new AgentVersionError(notFound);
     return null;
   }
   if (!response.ok) {
@@ -206,23 +212,59 @@ export async function binaryRelease(
   }
 }
 
+/** The committed lock each npm agent is installed from in the sandbox. */
+function npmLock(agent: VersionedAgent): LockedStarter {
+  switch (agent) {
+    case 'claude_code':
+    case 'codex':
+      return lockedStarter('agent-tools');
+    case 'opencode':
+      return OPENCODE_LOCK;
+    case 'pi':
+      return lockedStarter('pi-tools');
+  }
+}
+
+const lockPackageJson = z.object({
+  dependencies: z.record(z.string(), z.string()),
+});
+
+/** The version of `agent`'s npm package that its committed lock's package.json names. */
+export function lockedNpmVersion(agent: VersionedAgent): string {
+  const name = AGENT_NPM_PACKAGES[agent].package;
+  const file = npmLock(agent).files.find(
+    (entry) => entry.path === 'package.json',
+  );
+  const version =
+    file && 'text' in file
+      ? lockPackageJson.parse(JSON.parse(file.text)).dependencies[name]
+      : undefined;
+  if (!version) throw new Error(`The ${agent} lock names no ${name} version.`);
+  return version;
+}
+
 /** The version of `agent`'s npm package `version` names on npm: itself, or what `latest` is now. */
 export async function npmVersion(
   agent: VersionedAgent,
   version: string,
   lookup: Lookup = {},
+  sandboxAgentName?: string,
 ): Promise<string> {
-  const pkg = AGENT_NPM_PACKAGES[agent].package;
+  const pkg = agentNpmPackage(agent, version);
+  const fix = sandboxAgentName
+    ? `Install a version npm has (npm view ${pkg} versions), or run with a different agent.`
+    : `Choose latest or a version npm lists (npm view ${pkg} versions).`;
   const json = await getJson(
     `${NPM_REGISTRY}/${pkg}/${checkedSpec(version)}`,
     lookup,
-    `${pkg} ${version} on npm`,
+    sandboxAgentName
+      ? `${sandboxAgentName} ${version} on npm as ${pkg}`
+      : `${pkg} ${version} on npm`,
     'Run again once npm answers.',
+    sandboxAgentName
+      ? `${sandboxAgentName} ${version} isn't on npm as ${pkg}, so the sandbox can't install it. ${fix}`
+      : `npm has no ${pkg} ${version}. ${fix}`,
   );
-  if (json === null)
-    throw new AgentVersionError(
-      `npm has no ${pkg} ${version}. Choose latest or a version npm lists (npm view ${pkg} versions).`,
-    );
   const found = z.object({ version: z.string() }).safeParse(json);
   if (
     !found.success ||
@@ -230,28 +272,32 @@ export async function npmVersion(
     (version !== 'latest' && found.data.version !== version)
   )
     throw new AgentVersionError(
-      `npm answered for ${pkg} ${version} with no matching release version. Choose latest or a version npm lists (npm view ${pkg} versions).`,
+      `npm answered for ${sandboxAgentName ?? pkg} ${version} with no matching release version. ${fix}`,
     );
   return found.data.version;
 }
 
-/**
- * Before any sandbox starts: checks the vendor build of each binary agent's host version that isn't its pin, and
- * records it for the sandbox's install. Refuses an agent whose version has no published SHA-256. A release this process
- * already checked, as doctor's or quick try's readiness does before a run plans it, isn't looked up again.
- */
+/** Reuse confirmed releases across readiness and run planning. Failed lookups can be retried. */
+const verifiedNpmReleases = new Set<string>();
+
+/** Check each unpinned host version before starting a sandbox. Binary installs also need the verified build. */
 export async function checkSandboxVersions(
   agents: { kind: AgentKind; sandboxVersion: string }[],
   lookup: Lookup = {},
 ): Promise<void> {
-  for (const { kind, sandboxVersion } of agents)
-    if (
-      isBinaryAgent(kind) &&
-      overlayVersion(kind, sandboxVersion) &&
-      !isVerifiedRelease(kind, sandboxVersion)
-    )
-      recordVerifiedRelease(
-        kind,
-        await binaryRelease(kind, sandboxVersion, lookup),
-      );
+  for (const { kind, sandboxVersion } of agents) {
+    const version = overlayVersion(kind, sandboxVersion);
+    if (version === undefined) continue;
+    if (isBinaryAgent(kind)) {
+      if (!isVerifiedRelease(kind, version))
+        recordVerifiedRelease(kind, await binaryRelease(kind, version, lookup));
+      continue;
+    }
+    if (version === lockedNpmVersion(kind)) continue;
+    const key = `${kind}\0${version}`;
+    if (verifiedNpmReleases.has(key)) continue;
+    const { name } = SELF_RUN_AGENTS.find((entry) => entry.kind === kind)!;
+    await npmVersion(kind, version, lookup, name);
+    verifiedNpmReleases.add(key);
+  }
 }

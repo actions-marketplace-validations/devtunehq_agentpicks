@@ -2,8 +2,8 @@
  * ABOUTME: Turns the chosen agent and model into what a run launches: the model id the job
  * carries, the provider an OpenCode or Pi run calls, and the model argument run-agent.sh takes.
  * OpenCode and Pi need a provider and a named model; Claude Code, Codex, the Antigravity CLI and
- * Muse Code take the model as given, `default` included. `planAgents` also checks each binary
- * agent's version against its vendor's published build before a run starts anything.
+ * Muse Code take the model as given, `default` included. `planAgents` also checks each unpinned
+ * agent version against npm or its vendor before a run starts anything.
  */
 import { OPENCODE_MODELS } from '../run/opencode-models';
 import { checkSandboxVersions } from './agent-releases';
@@ -55,7 +55,7 @@ export async function planAgents(
   const plans = choices.map((choice) => planAgent(chooseAgent(io, choice)));
   await checkSandboxVersions(
     plans.map(({ agent }) => agent),
-    { env: io.env },
+    io,
   );
   return plans;
 }

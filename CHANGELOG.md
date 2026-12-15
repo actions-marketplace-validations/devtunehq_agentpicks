@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.21.0
+
+- Local runs, `agent-install` and the GitHub Action support OpenCode 2.x through `@opencode/cli` and still use `opencode-ai` for 1.x.
+- The pinned OpenCode is now 2.4.5 from `@opencode/cli` (was 1.19.6 from `opencode-ai`). `agent-install opencode` prints it when you leave out `--version`. The other agents' pins are unchanged.
+- Local runs now stop before Docker if npm can't confirm an unpinned agent version, with instructions for what to do next.
+- When the sandbox image can't be pulled or built, `try`, `run` and `compare-sdk` name the Docker step that stopped and give a command to recover where there is one.
+- Sandbox and agent image builds no longer print Docker's build output, even with `--verbose`. A failed agent install reports the stage, the agent version, Docker's exit status when there is one, and what to do next.
+- `inspect` and `inspect --json` give one next step for 4xx responses and connection failures when no outside host returned a 5xx response.
+- `compare-sdk` uses colons on stderr for plain `Unmeasured` diagnostics and Docker advice with `--json`. The JSON report's fields are unchanged.
+- [Compare SDKs](https://docs.devtune.ai/agent-picks/compare-sdk) now covers release pins, local candidates and check results.
+- The Quickstart and run guides use `npx @devtune/agentpicks@latest` and show how to choose a first test with `try --guided`.
+- `try --guided` shows the Docker version once in the preview.
+- The upload guide shows the terminal batch counter for several bundles.
+- `agent-install -h` keeps the `--job` list explanation together.
+- `agent-install` includes the download size in bytes for locked Antigravity CLI and Muse Code builds.
+- `try --from` suggests the corrected command with the common job you named when it recognises the job.
+- Piped `run` with no arguments suggests `try <common job>` for a quick start.
+
 ## 0.20.0
 
 - Runs on your machine install the agent version you have for every agent.
@@ -30,8 +48,8 @@
   npm release and another release, a local candidate archive or both, each in
   a fresh Docker sandbox. It needs no coding agent, provider key or DevTune
   sign-in, and uploads nothing. Exit 0 means every check passed, 1 a failed
-  check or a usage error, and 2 that a row is Unmeasured. The README's Compare SDKs section
-  covers pinning the releases.
+  check or a usage error, and 2 that a row is Unmeasured. See
+  [Compare SDKs](https://docs.devtune.ai/agent-picks/compare-sdk) to pin the releases.
 - Sandboxes now install OpenCode 1.19.6, Pi 1.10.0, Antigravity CLI 1.5.30 and
   Muse Code 1.4.28-R10562.1 (were 1.19.0, 1.2.0, 1.5.21 and 1.4.14-R7309.1).
   Claude Code stays at 2.1.346 and Codex at 0.177.4. The GitHub Action's

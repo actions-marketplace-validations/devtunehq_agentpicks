@@ -60,12 +60,7 @@ import { runRequirements, sandboxImageTag } from './image';
 import { runRefusal } from './init-detect';
 import { agentpicksInvocation } from './invocation';
 import type { CliContext } from './main';
-import {
-  localRecipe,
-  pinnedImage,
-  pullDisabled,
-  SANDBOX_IMAGE_FORMAT,
-} from './sandbox-image';
+import { SANDBOX_IMAGE_FORMAT } from './sandbox-image';
 import { SELF_RUN_AGENTS } from './self-run-agents';
 import { jsonText } from './terminal-text';
 
@@ -295,13 +290,17 @@ async function dockerChecks(
   ]);
   clearTimeout(timer);
   if (version.status === 'rejected') {
-    if (!(version.reason instanceof DockerRequiredError)) throw version.reason;
+    const missing = version.reason instanceof DockerRequiredError;
     return [
       {
         check: 'docker',
         status: 'fail',
-        summary: 'Docker: no docker command on PATH',
-        fix: `Install Docker (https://docs.docker.com/get-docker/), start it, then run ${invocation} doctor again.`,
+        summary: missing
+          ? 'Docker: no docker command on PATH'
+          : 'Could not check Docker',
+        fix: missing
+          ? `Install Docker (https://docs.docker.com/get-docker/), start it, then run ${invocation} doctor again.`
+          : `Check docker version and docker context ls, then run ${invocation} doctor again.`,
       },
     ];
   }
@@ -342,7 +341,7 @@ async function dockerChecks(
     } catch (error) {
       if (!(error instanceof UnsupportedArchitectureError)) throw error;
       refusal = {
-        summary: `Docker ${dockerVersion}: ${error.message}`,
+        summary: `Docker ${dockerVersion}: unsupported or missing architecture`,
         fix: 'Run agentpicks on an x86_64 or arm64 machine.',
       };
     }
@@ -365,10 +364,8 @@ async function dockerChecks(
       inspect: answered(inspect),
       bytes: unpacked,
       invocation,
-      pin: pinnedImage(ctx.dockerfileDir, ctx.io.readFile),
-      recipeFor: (platform) =>
-        localRecipe(ctx.dockerfileDir, platform, ctx.io.readFile),
-      noPull: pullDisabled(ctx.io.env),
+      dockerfileDir: ctx.dockerfileDir,
+      io: ctx.io,
     }),
     ...agentImagesCheck(
       agentImages.status === 'fulfilled' ? agentImages.value : null,

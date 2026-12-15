@@ -212,6 +212,9 @@ describe('CLI arg parsing, agent discovery, and --from defaults', () => {
       kind: 'setup',
       setup: null,
     });
+    expect(() =>
+      parseRunCommand([], { picker: false, env: { npm_command: 'exec' } }),
+    ).toThrow('npx @devtune/agentpicks try <common job>');
     expect(() => parseRunCommand(['--json'], { picker: true })).toThrow(
       /^Choose a common job with --from: /,
     );
@@ -288,7 +291,7 @@ describe('CLI arg parsing, agent discovery, and --from defaults', () => {
         [`${FAKE_HOME}/.codex/config.toml`]:
           'model = "gpt-6.1-sol"\n[profiles.fast]\nmodel = "other"\n',
         [`${FAKE_HOME}/.config/opencode/opencode.json`]:
-          '{\n  // comment\n  "model": "anthropic/claude-sonnet-5", /* pinned */\n}\n',
+          '{\n  // comment\n  "model": {"providerID":"anthropic","model":"claude-sonnet-5"}, /* pinned */\n}\n',
         [`${FAKE_HOME}/.pi/agent/settings.json`]: JSON.stringify({
           defaultProvider: 'openai',
           defaultModel: 'gpt-6-luna',

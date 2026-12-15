@@ -62,12 +62,8 @@ export interface StatusLine {
 }
 
 export interface RunProgress {
-  /**
-   * Starts a stage named by `label` ("Running Codex"), ending the one before; a `NamedStage` shows its `label`. A
-   * `streamed` stage, whose progress is Docker's own output on stderr, prints its label as a line, as a stage does off
-   * a terminal, and shows nothing more.
-   */
-  stage(label: string | NamedStage, options?: { streamed?: boolean }): void;
+  /** Starts the named stage, ending the previous one. */
+  stage(label: string | NamedStage): void;
   /** The agent's latest step, shown after the stage's time on a terminal until the stage ends; elsewhere, nothing. */
   step(text: string): void;
   /**
@@ -144,14 +140,10 @@ export function runProgress({
     drawn = null;
   };
   return {
-    stage(named, { streamed = false } = {}) {
+    stage(named) {
       stop();
       if (cancelled) return;
       const next = typeof named === 'string' ? named : named.label;
-      if (streamed) {
-        out(`  ${next}…`);
-        return;
-      }
       label = next;
       since = Date.now();
       if (status) {

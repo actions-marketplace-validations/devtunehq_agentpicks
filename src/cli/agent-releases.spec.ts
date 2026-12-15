@@ -15,6 +15,7 @@ import {
   binaryRelease,
   checkSandboxVersions,
   type Fetch,
+  lockedNpmVersion,
   type Lookup,
   npmVersion,
 } from './agent-releases';
@@ -263,6 +264,19 @@ describe('GitHub token', () => {
 });
 
 describe('npmVersion', () => {
+  it('looks up each OpenCode release on its own npm package', async () => {
+    const { lookup } = stubFetch({
+      'https://registry.npmjs.org/opencode-ai/1.19.6': { version: '1.19.6' },
+      'https://registry.npmjs.org/@opencode/cli/2.5.1': { version: '2.5.1' },
+      'https://registry.npmjs.org/@opencode/cli/latest': { version: '2.5.1' },
+    });
+    for (const version of ['1.19.6', '2.5.1', 'latest']) {
+      expect(await npmVersion('opencode', version, lookup)).toBe(
+        version === 'latest' ? '2.5.1' : version,
+      );
+    }
+  });
+
   it("resolves latest to npm's version now and checks a named one is published", async () => {
     const { lookup, asked } = stubFetch({
       'https://registry.npmjs.org/@openai/codex/latest': { version: '0.180.0' },
@@ -280,7 +294,26 @@ describe('npmVersion', () => {
 });
 
 describe('checkSandboxVersions', () => {
-  it("records a binary agent's checked release for the sandbox's install, and looks up nothing for a pin or an npm agent", async () => {
+  it('checks each published npm version once across readiness and run planning', async () => {
+    const url = 'https://registry.npmjs.org/@openai/codex/0.173.0';
+    const { lookup, asked } = stubFetch({ [url]: { version: '0.173.0' } });
+    const agent = { kind: 'codex', sandboxVersion: '0.173.0' } as const;
+    await checkSandboxVersions([agent], lookup);
+    await checkSandboxVersions([agent], lookup);
+    expect(asked).toEqual([url]);
+  });
+
+  it('refuses a run when npm cannot confirm the host version', async () => {
+    const { lookup } = stubFetch({
+      'https://registry.npmjs.org/@earendil-works/pi-coding-agent/0.5.1':
+        new TypeError('fetch failed'),
+    });
+    await expect(
+      checkSandboxVersions([{ kind: 'pi', sandboxVersion: '0.5.1' }], lookup),
+    ).rejects.toThrow('Run again once npm answers.');
+  });
+
+  it("records a binary agent's checked release for the sandbox's install, and looks up nothing for pinned versions", async () => {
     const { lookup, asked } = stubFetch({
       [`${RELEASES}/tags/9.3.1`]: githubRelease('9.3.1'),
     });
@@ -291,7 +324,7 @@ describe('checkSandboxVersions', () => {
       [
         { kind: 'antigravity', sandboxVersion: '9.3.1' },
         { kind: 'muse_code', sandboxVersion: MUSE_CODE_LOCK.version },
-        { kind: 'codex', sandboxVersion: '0.173.0' },
+        { kind: 'codex', sandboxVersion: lockedNpmVersion('codex') },
       ],
       lookup,
     );
