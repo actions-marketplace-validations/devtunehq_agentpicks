@@ -177,7 +177,10 @@ function x86_64Assets(
       path: `${SANDBOX_ROOT}/run-agent.sh`,
       content:
         agent === 'opencode'
-          ? opencodeRunScript(RUN_AGENT_SH)
+          ? opencodeRunScript(
+              RUN_AGENT_SH,
+              agentVersion ?? pins.opencode.version,
+            )
           : agent === 'pi'
             ? piRunScript(RUN_AGENT_SH)
             : agent === 'muse_code'

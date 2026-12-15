@@ -170,8 +170,25 @@ export function configuredModel(
     for (const name of ['opencode.json', 'opencode.jsonc']) {
       const path = join(dir, name);
       modelConfigPaths.push(path);
-      const model = stringField(readJsonObject(io, path), 'model');
+      const config = readJsonObject(io, path);
+      const model = stringField(config, 'model');
       if (model) return { model, modelSource: path, modelConfigPaths };
+      const ref = config?.model;
+      if (
+        ref &&
+        typeof ref === 'object' &&
+        'providerID' in ref &&
+        'model' in ref
+      ) {
+        const provider = stringField(ref, 'providerID');
+        const id = stringField(ref, 'model');
+        if (provider && id)
+          return {
+            model: `${provider}/${id}`,
+            modelSource: path,
+            modelConfigPaths,
+          };
+      }
     }
     return { ...fallback, modelConfigPaths };
   }

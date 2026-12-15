@@ -4,7 +4,7 @@
  * pick and the packages that show it, a use run's check, the agent's own words around the pick, the requests it
  * made outside package registries and model APIs, its tokens where the bundle proves the whole run's usage (per
  * model when the source names the model, or for Codex, the model it was asked for), the diffstat, and Next, when a failed
- * check, a check the agent edited or a 5xx status on an outside request points at what to look at or change. The flags
+ * check, a check the agent edited or a failed outside request points at what to look at or change. The flags
  * print the whole diff, the transcript or the request list instead, or the page as JSON, with Next's lines as `next`. A
  * prefix that names several runs lists them and exits 1.
  */
@@ -474,8 +474,7 @@ function liveCallLines(calls: LiveCall[], inspect: string): string[] {
 
 /**
  * What the bundle points at, each with what to run or change: the step a failed check failed on, the check files an
- * agent changed under a check that reads check_edited, then the outside hosts whose requests got a 5xx status in the
- * sandbox. `manifest` holds what the check ran and the stack whose own check it ran.
+ * agent changed under a check that reads check_edited, then failed outside requests, prioritising 5xx responses.
  */
 function nextLines(
   run: Omit<InspectedRun, 'next'>,
@@ -495,15 +494,35 @@ function nextLines(
       `${step[0]!.toUpperCase()}${step.slice(1)}${exit}. Run ${inspect} --diff to see what the agent changed.`,
     );
   }
-  const serverErrors = run.requestList.filter(
+  const failures = run.failures.requests;
+  const serverErrors = failures.filter(
     ({ status }) => status !== null && status >= 500,
   );
   const hosts = [...new Set(serverErrors.map(({ host }) => host))];
   const statuses = [...new Set(serverErrors.map(({ status }) => status))];
-  if (hosts.length > 0)
+  if (hosts.length > 0) {
     next.push(
       `Requests to ${hosts[0]}${hosts.length > 1 ? ` and ${hosts.length - 1} other host${hosts.length > 2 ? 's' : ''}` : ''} got ${statuses.join(' or ')} inside the sandbox. Run ${inspect} --requests to list them.`,
     );
+    return next;
+  }
+
+  const byHost = new Map<string, Set<string>>();
+  for (const { host, status } of failures) {
+    if (status !== null && status < 400) continue;
+    const reasons = byHost.get(host) ?? new Set<string>();
+    reasons.add(status === null ? 'connection failed' : String(status));
+    byHost.set(host, reasons);
+  }
+  if (byHost.size > 0) {
+    const shown = [...byHost]
+      .slice(0, PAGE_FAILURES)
+      .map(([host, reasons]) => `${host} (${[...reasons].join(', ')})`);
+    const more = byHost.size - shown.length;
+    next.push(
+      `Failed requests to ${shown.join(', ')}${more ? ` and ${more} more` : ''}. Run ${inspect} --requests to list them.`,
+    );
+  }
   return next;
 }
 

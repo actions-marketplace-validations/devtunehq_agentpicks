@@ -9,6 +9,7 @@ import { MUSE_CODE_LOCK } from '../run/muse-code-lock';
 import { sandboxImageContext } from '../sandbox-image/context';
 import { DockerRequiredError } from '../sandbox/docker';
 import { planAgent } from './agent-plan';
+import { lockedNpmVersion } from './agent-releases';
 import { chooseAgent } from './discover';
 import { doctorCommand, type DoctorHost } from './doctor';
 import { TARGET } from './fake-devtune';
@@ -19,7 +20,11 @@ import { detectRepository, runRefusal } from './init-detect';
 import { main } from './main';
 import { defaultStack, firstReadyAgent } from './quick-try';
 import { SANDBOX_IMAGE_FORMAT } from './sandbox-image';
-import { createCliContext } from './test-utils/cli-harness';
+import {
+  createCliContext,
+  fakeSandboxProvider,
+  tempDirFixture,
+} from './test-utils/cli-harness';
 
 const TAG = `agentpicks-sandbox:${RUNNER.version}`;
 const SAVED_LOGIN = `${FAKE_HOME}/.config/agentpicks/credentials.json`;
@@ -195,6 +200,50 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe('an npm agent with no matching release', () => {
+  const temp = tempDirFixture('agentpicks-missing-release-');
+
+  it('refuses run and quick try before Docker, gives the fix in doctor and skips the agent in init defaults', async () => {
+    const machine = {
+      commands: { opencode: '2.5.1' },
+      files: {
+        [`${FAKE_HOME}/.config/opencode/opencode.json`]:
+          '{"model":"openai/gpt-5"}',
+      },
+      env: { OPENAI_API_KEY: 'test-key' },
+      fetch: vi.fn(async () => new Response(null, { status: 404 })),
+    };
+    const { lines } = await doctor(machine, doctorHost(), ['--json']);
+    const agent = JSON.parse(lines.join('\n')).checks.find(
+      (check: { agent?: string }) => check.agent === 'opencode',
+    );
+    expect(agent).toMatchObject({
+      ready: false,
+      fix: expect.stringMatching(
+        /OpenCode 2\.5\.1.*npm view @opencode\/cli versions/,
+      ),
+    });
+
+    for (const argv of [
+      ['run', '--from', 'error-tracking', '--agent', 'opencode'],
+      ['try'],
+    ]) {
+      const ctx = createCliContext({
+        io: fakeHost(machine),
+        cwd: temp.dir(),
+        provider: fakeSandboxProvider().provider,
+      });
+      expect(await main(argv, ctx)).toBe(1);
+      expect(ctx.errors).toContain(agent.fix);
+      expect(ctx.dockerCalls).toEqual([]);
+    }
+    const detected = await detectRepository(temp.dir(), fakeHost(machine));
+    expect(detected.agents).toEqual([]);
+    // Each command retries the missing release, even in the same process.
+    expect(machine.fetch).toHaveBeenCalledTimes(4);
+  });
+});
+
 describe('agentpicks doctor', () => {
   it('checks a ready machine, picks the first ready agent for Next:, and omits Next: when blocked', async () => {
     const okRes = await doctor(READY);
@@ -334,13 +383,13 @@ describe('agentpicks doctor', () => {
       READY,
       doctorHost(
         fakeDocker({
-          info: 's390x\t/var/lib/docker\tArch Linux\tdevbox',
+          info: 'private unsupported platform\t/var/lib/docker\tArch Linux\tdevbox',
           imageReply: { exitCode: 1, stdout: '', stderr: 'i/o timeout' },
         }),
       ),
     );
     expect(badArch.code).toBe(1);
-    expect(badArch.lines[1]).toContain('s390x');
+    expect(badArch.lines.join()).not.toContain('private');
 
     const lowDisk = await doctor(
       { ...READY, env: { ...READY.env, npm_command: 'exec' } },
@@ -364,6 +413,58 @@ describe('agentpicks doctor', () => {
     }
   });
 
+  it('keeps an unanswered Docker probe in the JSON report without exposing its exception', async () => {
+    const result = await doctor(
+      READY,
+      {
+        ...doctorHost(),
+        docker: async () => {
+          throw new Error('private Docker endpoint');
+        },
+      },
+      ['--json'],
+    );
+    expect(result.code).toBe(1);
+    expect(result.lines.join()).not.toContain('private');
+    expect(JSON.parse(result.lines[0]!).checks).toContainEqual(
+      expect.objectContaining({
+        check: 'docker',
+        status: 'fail',
+        fix: expect.stringContaining('docker version'),
+      }),
+    );
+  });
+
+  it('reports a broken install as a failed image check even on a cold machine', async () => {
+    for (const [file, text] of [
+      ['images.json', JSON.stringify({ sandbox: 'private invalid reference' })],
+      ['Dockerfile', ''],
+    ] as const) {
+      const files = { [`/pkg/docker/${file}`]: text };
+      const d = fakeDocker({ image: null });
+      const result = await doctor({ ...READY, files }, doctorHost(d), [
+        '--json',
+      ]);
+      expect(result.code).toBe(1);
+      expect(result.lines).toHaveLength(1);
+      expect(result.lines[0]).not.toContain('private');
+      expect(JSON.parse(result.lines[0]!)).toMatchObject({
+        ok: false,
+        checks: expect.arrayContaining([
+          expect.objectContaining({
+            check: 'sandbox-image',
+            status: 'fail',
+            built: null,
+            fix: expect.stringContaining('@devtune/agentpicks'),
+          }),
+        ]),
+      });
+      expect(d.calls.some(([cmd]) => cmd === 'pull' || cmd === 'build')).toBe(
+        false,
+      );
+    }
+  });
+
   it('reports sandbox image provenance, agent image sizes, build cache, and cleanup thresholds', async () => {
     const ref = `ghcr.io/devtunehq/agentpicks-sandbox@sha256:3f2a91c0${'0'.repeat(56)}`;
     const pinned = {
@@ -381,23 +482,23 @@ describe('agentpicks doctor', () => {
       );
       expect(res.code).toBe(0);
       expect(d.calls.every((c) => c[0] !== 'pull')).toBe(true);
-      return res.lines[3];
+      return res.lines.join('\n');
     };
     expect(await imageLine(null, pinned)).toContain(
-      'first run pulls it from ghcr.io',
+      `docker pull --platform linux/amd64 ${ref}`,
     );
     expect(await imageLine(null)).toContain('first run builds it');
-    expect(
-      await imageLine(null, pinned, { AGENTPICKS_NO_PULL: '1' }),
-    ).toContain('AGENTPICKS_NO_PULL');
+    const disabled = await imageLine(null, pinned, { AGENTPICKS_NO_PULL: '1' });
+    expect(disabled).toContain('AGENTPICKS_NO_PULL');
+    expect(disabled).not.toContain('docker pull');
     expect(
       await imageLine(sandboxInspect({ digests: [ref] }), pinned),
     ).toContain('pulled from ghcr.io (sha256:3f2a91c0)');
     expect(
       await imageLine(sandboxInspect({ platform: 'linux/arm64' }), pinned),
     ).toContain('linux/amd64');
-    expect(await imageLine(sandboxInspect({ labels: {} }))).toContain(
-      "isn't this version's",
+    expect(await imageLine(sandboxInspect({ labels: {} }), pinned)).toContain(
+      `docker pull --platform linux/amd64 ${ref}`,
     );
     expect(
       (
@@ -838,7 +939,7 @@ describe('agentpicks doctor', () => {
     }
   });
 
-  it('marks a binary agent not ready when run would refuse its version, as run says, and looks up nothing for a pin or an npm agent', async () => {
+  it('marks a binary agent not ready when run would refuse its version, as run says, and looks up nothing for a pin', async () => {
     const asked: string[] = [];
     vi.stubGlobal('fetch', async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -853,7 +954,9 @@ describe('agentpicks doctor', () => {
     });
     const muse = (
       release: string,
-      others: Record<string, string> = READY.commands,
+      others: Record<string, string> = {
+        claude: lockedNpmVersion('claude_code'),
+      },
     ) => ({
       commands: {
         ...others,

@@ -25,7 +25,8 @@ import { parse } from 'yaml';
 import packageJson from '../../package.json';
 import { AGENT_NPM_PACKAGES, type VersionedAgent } from '../run/agent-version';
 import { ANTIGRAVITY_LOCK } from '../run/antigravity-lock';
-import { lockedNpmVersion } from './agent-install';
+import { agentInstallAt } from './agent-install';
+import { lockedNpmVersion } from './agent-releases';
 import { DEFAULT_OUT_DIR, parseRunArgs, parseRunCommand } from './args';
 import { fakeHost } from './fake-host';
 import { main } from './main';
@@ -473,6 +474,38 @@ describe('action.yml wiring, summary step, and run script', () => {
 });
 
 describe("the action's install-agent input", () => {
+  it.each([
+    ['1.19.6', 'opencode-ai', '1.19.6'],
+    ['2.5.1', '@opencode/cli', '2.5.1'],
+    ['latest', '@opencode/cli', '2.5.1'],
+  ] as const)(
+    'installs OpenCode %s from the package agent-install resolves',
+    async (version, pkg, resolved) => {
+      const install = await agentInstallAt(
+        'opencode',
+        version,
+        fakeHost({}),
+        async () => Response.json({ version: resolved }),
+      );
+      const run = runScript({
+        inputs: {
+          agent: 'opencode',
+          'install-agent': 'true',
+          'agent-version': version,
+        },
+        path: runnerPath({
+          npx: installNpx(JSON.stringify(install)),
+          npm: printsArgsAndSecrets('npm'),
+        }),
+      });
+      expect(run.status, run.stderr).toBe(0);
+      expect(run.stderr).toContain(
+        `agent-install opencode --version ${version}\n`,
+      );
+      expect(run.stdout).toContain(`npm=${pkg}@${resolved}\n`);
+    },
+  );
+
   it.each(Object.keys(AGENT_NPM_PACKAGES) as VersionedAgent[])(
     'installs npm agent %s at locked version without exposing secrets',
     async (kind) => {

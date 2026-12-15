@@ -130,9 +130,9 @@ run it. Without --stack or --repo, --from runs in express; without --agent or
 --model, it runs the first agent doctor marks ready.
 --only use asks a job file's use request, early stop off, and runs its success
 check before and after the agent; --no-check skips it. --verbose prints each step of
-the agent's transcript as it works, and Docker's output as an image builds (only the
-sandbox image's with several runs at once); in CI (CI or GITHUB_ACTIONS set), each
-bundle's transcript once written instead. --concurrency runs up to <n> runs at
+the agent's transcript as it works. In CI (CI nonempty or GITHUB_ACTIONS=true),
+it prints each bundle's redacted transcript once written. Docker build logs
+stay private even with --verbose. --concurrency runs up to <n> runs at
 once, 1 to 8, and refuses before any run starts when Docker lacks the CPUs, memory
 or disk for them; --concurrency 1 runs them one after another. Without it, runs go
 2 at a time when Docker has room, else one after another. The runs share the
@@ -236,9 +236,9 @@ run with the most recently saved link. Pass --dir for bundles outside ./agentpic
     description: `Compare a baseline with another release, a local candidate or both.
 Each release directory holds package-lock.json and sdk.tgz. The candidate
 must use the baseline version. The check exports a default function that
-receives the imported SDK and returns true or false. See the README for
-pinning instructions. Exit 0 for all passed, 1 for a failed check or usage
-error, 2 for Unmeasured and 130 for cancellation.`,
+receives the imported SDK and returns true or false. Exit 0 for all passed,
+1 for a failed check or usage error, 2 for Unmeasured and 130 for cancellation.
+To pin releases, see https://docs.devtune.ai/agent-picks/compare-sdk`,
     examples: [
       'agentpicks compare-sdk --package my-sdk --baseline base --release next --check check.mjs --json',
       'agentpicks compare-sdk --package my-sdk --baseline base --candidate candidate.tgz --check check.mjs',
@@ -335,16 +335,13 @@ command for the first agent ready to run. --json prints one JSON object.`,
 agentpicks agent-install --job <file> [--version <version|latest>]`,
     description: `Prints, as JSON, how to install the agent at the version this release of agentpicks
 locks: npm, the package to install globally, or for Antigravity CLI and Muse Code,
-url and sha256, the Linux build for this machine's CPU and its checksum, with
-extract naming the file to take from a .tar.gz. command is the command the agent
-installs. --version prints the install for that version instead, or for latest,
-the agent's latest release, looked up when it runs: npm's for an npm agent, and
-for Antigravity CLI and Muse Code the vendor's Linux build with its size and
-SHA-256. A version whose vendor publishes no SHA-256 is refused. GITHUB_TOKEN, or
-else GH_TOKEN, when set, goes to api.github.com only, for the Antigravity CLI
-lookup. --job prints a
-list of them, one for each agent the job file's agents: names. The GitHub
-Action's install-agent input installs from it.`,
+url, size in bytes and sha256 for the Linux build for this machine's CPU.
+extract names the file to take from a .tar.gz. command names the installed
+command. Use --version to choose a release or --version latest to look up the
+latest release. Binary releases need a vendor SHA-256. For the Antigravity CLI
+lookup, GITHUB_TOKEN or else GH_TOKEN goes only to api.github.com when set.
+--job prints a list with one entry per agent in the job file's agents field.
+The GitHub Action's install-agent input installs from this list.`,
     examples: [
       'agentpicks agent-install claude-code',
       'agentpicks agent-install antigravity --version latest',

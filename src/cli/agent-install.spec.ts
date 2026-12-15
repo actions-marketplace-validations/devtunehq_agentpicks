@@ -11,11 +11,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AGENT_NPM_PACKAGES, type VersionedAgent } from '../run/agent-version';
 import { ANTIGRAVITY_LOCK } from '../run/antigravity-lock';
 import { MUSE_CODE_AARCH64_LOCK, MUSE_CODE_LOCK } from '../run/muse-code-lock';
-import {
-  agentInstall,
-  agentInstallAt,
-  lockedNpmVersion,
-} from './agent-install';
+import { agentInstall, agentInstallAt } from './agent-install';
+import { lockedNpmVersion } from './agent-releases';
 import { fakeHost } from './fake-host';
 import { main } from './main';
 import { createCliContext, tempDirFixture } from './test-utils/cli-harness';
@@ -145,6 +142,7 @@ describe('agentpicks agent-install', () => {
       command: 'agy',
       version: ANTIGRAVITY_LOCK.version,
       url: ANTIGRAVITY_LOCK.url,
+      size: ANTIGRAVITY_LOCK.size,
       sha256: ANTIGRAVITY_LOCK.sha256,
       extract: 'antigravity',
     });
@@ -152,6 +150,7 @@ describe('agentpicks agent-install', () => {
       agentInstall('antigravity', { platform: 'linux', arch: 'arm64' }),
     ).toMatchObject({
       url: ANTIGRAVITY_LOCK.aarch64.url,
+      size: ANTIGRAVITY_LOCK.aarch64.size,
       sha256: ANTIGRAVITY_LOCK.aarch64.sha256,
     });
     expect(agentInstall('muse-code', LINUX_X64)).toEqual({
@@ -159,12 +158,14 @@ describe('agentpicks agent-install', () => {
       command: 'muse',
       version: MUSE_CODE_LOCK.version,
       url: MUSE_CODE_LOCK.url,
+      size: MUSE_CODE_LOCK.size,
       sha256: MUSE_CODE_LOCK.sha256,
     });
     expect(
       agentInstall('muse-code', { platform: 'linux', arch: 'arm64' }),
     ).toMatchObject({
       url: MUSE_CODE_AARCH64_LOCK.url,
+      size: MUSE_CODE_AARCH64_LOCK.size,
       sha256: MUSE_CODE_AARCH64_LOCK.sha256,
     });
 
@@ -201,7 +202,7 @@ describe('agentpicks agent-install', () => {
     const npmAgents = [
       ['claude-code', '@anthropic-ai/claude-code', 'claude'],
       ['codex', '@openai/codex', 'codex'],
-      ['opencode', 'opencode-ai', 'opencode'],
+      ['opencode', '@opencode/cli', 'opencode'],
       ['pi', '@earendil-works/pi-coding-agent', 'pi'],
     ] as const;
     for (const version of ['latest', '9.9.9'])
@@ -342,7 +343,6 @@ describe('agentpicks agent-install', () => {
       expect(JSON.parse(printed.lines.join('\n'))).toEqual(
         agentInstall(agent, LINUX_X64),
       );
-      expect(JSON.parse(printed.lines.join('\n'))).not.toHaveProperty('size');
     }
     expect(asked).toEqual([]);
   });
@@ -404,7 +404,7 @@ describe('agentpicks agent-install', () => {
     ).toEqual([]);
     expect(
       driftedPins(
-        `\`npm install -g @anthropic-ai/claude-code@0.0.0-drift\`\nnpm install -g @openai/codex\nnpm install -g opencode-ai@${lockedNpmVersion('opencode')} @earendil-works/pi-coding-agent@0.0.0-drift`,
+        `\`npm install -g @anthropic-ai/claude-code@0.0.0-drift\`\nnpm install -g @openai/codex\nnpm install -g @opencode/cli@${lockedNpmVersion('opencode')} @earendil-works/pi-coding-agent@0.0.0-drift`,
       ),
     ).toEqual([
       '@anthropic-ai/claude-code@0.0.0-drift',

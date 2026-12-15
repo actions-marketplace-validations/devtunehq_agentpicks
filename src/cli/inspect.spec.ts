@@ -436,12 +436,10 @@ describe('agentpicks inspect', () => {
       page.lines.indexOf('Check     failed: the build failed.'),
     ).toBeLessThan(page.lines.indexOf('Failures'));
     const next = nextBlock(page.lines);
-    expect(next.find((l) => l.includes('--diff'))).toMatch(
-      /exit code 1.*agentpicks inspect 898e9b3f --diff/,
-    );
-    expect(next.find((l) => l.includes('--requests'))).toContain(
-      'browser.sentry-cdn.com',
-    );
+    expect(next).toEqual([
+      expect.stringMatching(/exit code 1.*agentpicks inspect 898e9b3f --diff/),
+      expect.stringMatching(/browser\.sentry-cdn\.com.*502.*--requests/),
+    ]);
     expect((await inspect('898e', '--requests')).lines).toEqual([
       '+00:12, +00:14  CONNECT browser.sentry-cdn.com 502 (failed)',
       '+01:15  POST o0.ingest.sentry.io/api/1/envelope/ 400 (failed)',
@@ -459,7 +457,7 @@ describe('agentpicks inspect', () => {
       {
         ...added(CLAUDE_CODE_TRANSCRIPT),
         'requests.jsonl': [
-          req('1', 'cdn.example.com', '/x', { status: 503 }),
+          req('1', 'docs.devtune.ai', '/x', { status: 503 }),
           req('2', 'api.example.com', '/x', { status: 500 }),
           req('4', 'docs.example.com', '/x', { status: 404 }),
         ].join('\n'),
@@ -476,9 +474,52 @@ describe('agentpicks inspect', () => {
     );
     const next2 = nextBlock((await inspect('2830')).lines);
     expect(next2.find((l) => l.includes('--requests'))).toMatch(
-      /cdn\.example\.com.*1 other host/,
+      /docs\.devtune\.ai.*1 other host.*503.*--requests/,
+    );
+    expect((await inspectJson('2830')).next).toEqual(
+      next2.map((line) => line.slice(2)),
     );
     expect(next2.find((l) => l.includes('--diff'))).not.toContain('exit code');
+  });
+
+  it('groups failed outside requests into one Next command, counting distinct hosts beyond the first three', async () => {
+    const failures = [
+      req('1', 'docs.example.com', '/a', { status: 404 }),
+      req('2', 'docs.example.com', '/b', { status: 404 }),
+      req('3', 'cdn.example.com', '/', { status: null, error: 'DNS' }),
+      req('4', 'api.openai.com', '/v1/models', { status: 502 }),
+    ];
+    await bundle(CLAUDE_RUN, {
+      'requests.jsonl': failures.join('\n'),
+      'requests-started.jsonl': req('6', 'unfinished.example.com', '/'),
+    });
+    const next = (await inspectJson('2830')).next;
+    expect(next).toEqual([
+      expect.stringContaining(
+        'docs.example.com (404), cdn.example.com (connection failed). Run agentpicks inspect 2830ec6c --requests',
+      ),
+    ]);
+    expect(nextBlock((await inspect('2830')).lines)).toEqual([`  ${next[0]}`]);
+
+    await bundle(
+      CLAUDE_RUN,
+      {
+        'requests.jsonl': [
+          ...failures,
+          req('7', 'docs.example.com', '/c', { status: 403 }),
+          ...['a', 'b', 'c', 'c'].map((host, i) =>
+            req(String(i + 8), host + '.example.com', '/', { status: 429 }),
+          ),
+        ].join('\n'),
+      },
+      { use: { ...PASSED, status: 'check_edited' } },
+    );
+    expect((await inspectJson('2830')).next).toEqual([
+      expect.stringContaining('agentpicks inspect 2830ec6c --diff'),
+      expect.stringContaining(
+        'docs.example.com (404, 403), cdn.example.com (connection failed), a.example.com (429) and 2 more.',
+      ),
+    ]);
   });
 
   it('names the check files an agent edited in Next by what the check ran, and gives --json the same lines', async () => {

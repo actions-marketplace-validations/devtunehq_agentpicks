@@ -23,7 +23,6 @@ import {
   removeOlderImages,
   removeSessionContainers,
   runRequirements,
-  type DockerBuild,
   type DockerRun,
 } from './image';
 import { cancelSandboxes, trackSandboxes } from './run-command';
@@ -224,33 +223,15 @@ describe('ensureAgentImage', () => {
       installSh.trimEnd().endsWith('source $S/install-agent-version.sh'),
     ).toBe(true);
 
-    const withoutBuildx = () => {
-      let ok = false;
-      return {
-        ...agentDocker({
-          buildx: false,
-          present: () => ok,
-          build: () => ((ok = true), {}),
-        }),
-        land: () => (ok = true),
-      };
-    };
-    const quiet = withoutBuildx();
-    const quietTag = await ensure({ run: quiet.run });
-    expect(quiet.options).toEqual([
+    let classicBuilt = false;
+    const classic = agentDocker({
+      buildx: false,
+      present: () => classicBuilt,
+      build: () => ((classicBuilt = true), {}),
+    });
+    expect(await ensure({ run: classic.run })).toBe(tag);
+    expect(classic.options).toEqual([
       { timeoutMs: 600_000, signal: undefined, env: { DOCKER_BUILDKIT: '0' } },
-    ]);
-    const loud = withoutBuildx();
-    const streamed: Parameters<DockerBuild>[1][] = [];
-    expect(
-      await ensure({
-        run: loud.run,
-        verbose: true,
-        build: async (_a, o) => (streamed.push(o), loud.land(), BUILT),
-      }),
-    ).toBe(quietTag);
-    expect(streamed).toEqual([
-      expect.objectContaining({ stream: true, env: { DOCKER_BUILDKIT: '0' } }),
     ]);
 
     let agBuilt = false;
@@ -274,7 +255,42 @@ describe('ensureAgentImage', () => {
     ).toContain(ANTIGRAVITY_LOCK.sha256);
   });
 
-  it('handles concurrent race, bounded error tails, verbose streaming, timeouts, aborts, disk check, and missing images', async () => {
+  it('keeps rejected Docker commands private and preserves cancellation during a build', async () => {
+    const docker = agentDocker();
+    const interrupt = new AbortController();
+    const rejected = (cancel: boolean) =>
+      ensure({
+        signal: interrupt.signal,
+        run: async (args) => {
+          if (args[0] !== 'build') return docker.run(args);
+          if (cancel) interrupt.abort();
+          throw new Error('private-builder-marker');
+        },
+      });
+    const failure = rejected(false);
+    await expect(failure).rejects.toBeInstanceOf(SandboxSetupError);
+    await expect(failure).rejects.toThrow(/Codex 0\.173\.0.*docker version/);
+    await expect(failure).rejects.not.toThrow('private-builder-marker');
+    await expect(rejected(true)).rejects.toThrow('This operation was aborted');
+  });
+
+  it('keeps the build status when Docker rejects the final image inspection', async () => {
+    const docker = agentDocker();
+    let built = false;
+    const failure = ensure({
+      run: async (args) => {
+        if (built && args[1] === 'inspect')
+          throw new Error('private-inspect-marker');
+        if (args[0] !== 'build') return docker.run(args);
+        built = true;
+        return { ...OK, exitCode: 23, stderr: 'private-build-marker' };
+      },
+    });
+    await expect(failure).rejects.toThrow(/docker build exit 23/);
+    await expect(failure).rejects.not.toThrow(/private-.*-marker/);
+  });
+
+  it('handles concurrent race, timeouts, aborts, disk check, and missing images', async () => {
     let raced = false;
     expect(
       await ensure({
@@ -288,38 +304,10 @@ describe('ensureAgentImage', () => {
       }),
     ).toMatch(/^agentpicks-sandbox:0\.6\.0-codex-/);
 
-    const long = Array.from(
-      { length: 100 },
-      (_, i) => `#${i + 1} ${'x'.repeat(60)}`,
-    );
-    const errMsg = await ensure({
-      run: agentDocker({
-        build: () => ({ exitCode: 1, stderr: `${long.join('\n')}\n` }),
-      }).run,
-    }).catch((e: Error) => e.message);
-    const tail = errMsg.split("The end of Docker's output:\n")[1]!;
-    expect(tail.length).toBeLessThanOrEqual(1200);
-    expect(tail.endsWith(long.at(-1)!)).toBe(true);
-
-    const stages: [string, boolean | undefined][] = [];
-    await expect(
-      ensure({
-        run: agentDocker().run,
-        verbose: true,
-        stage: (l, o) => stages.push([stageLabel(l), o?.streamed]),
-        build: async () => ({ exitCode: 1, output: '' }),
-      }),
-    ).rejects.toThrow(/docker build exit 1/);
-    expect(stages).toEqual([
-      ['Installing Codex 0.173.0 into a cached image (once per version)', true],
-    ]);
-
     const timed = agentDocker({
       build: () => ({ exitCode: -1, stderr: '#7 [3/4] RUN npm install -g' }),
     });
-    await expect(ensure({ run: timed.run })).rejects.toThrow(
-      /longer than 600 s/,
-    );
+    await expect(ensure({ run: timed.run })).rejects.toThrow(/timeout 600 s/);
     expect(existsSync(timed.calls.find((c) => c[0] === 'build')!.at(-1)!)).toBe(
       false,
     );
@@ -346,15 +334,17 @@ describe('ensureAgentImage', () => {
     expect(lowDisk.calls.some((c) => c[0] === 'build')).toBe(false);
 
     await expect(ensure({ run: agentDocker().run })).rejects.toThrow(
-      /has no agentpicks-sandbox:0\.6\.0-codex-/,
+      /agentpicks-sandbox:0\.6\.0-codex-.*docker buildx use default/,
     );
-    await expect(
-      ensure({
+    for (const step of ['image inspect', 'run --rm']) {
+      const failure = ensure({
         run: fakeDocker([
-          ['image inspect', { exitCode: 1, stderr: 'No such image\n' }],
+          [step, { exitCode: 1, stderr: 'private-probe-marker' }],
         ]).run,
-      }),
-    ).rejects.toThrow(/inspecting the sandbox image/);
+      });
+      await expect(failure).rejects.toThrow(/docker version/);
+      await expect(failure).rejects.not.toThrow('private-probe-marker');
+    }
   });
 });
 
@@ -381,11 +371,11 @@ describe('agentImageProvider', () => {
     });
     const provider = makeProv(docker.run);
     await expect(provider.create({ timeoutMin: 1 })).rejects.toThrow(
-      /npm error 404 Not Found$/,
+      /docker build exit 1/,
     );
     const callCount = docker.calls.length;
     await expect(provider.create({ timeoutMin: 1 })).rejects.toThrow(
-      /npm error 404 Not Found$/,
+      /docker build exit 1/,
     );
     expect(docker.calls).toHaveLength(callCount);
     expect(docker.calls.filter((c) => c[0] === 'build')).toHaveLength(1);
@@ -414,12 +404,14 @@ describe('agentImageProvider', () => {
           build: () => ({ exitCode: 1, stderr: 'npm error 404\n' }),
         }),
       ),
-    ).toMatch(/Failed at installing Codex 0\.173\.0[\s\S]*npm error 404$/);
+    ).toMatch(
+      /Failed at installing Codex 0\.173\.0.*docker build exit 1.*network access/,
+    );
     expect(
       await failedRun(agentDocker({ build: () => ({ exitCode: -1 }) })),
     ).toMatch(/Failed at installing Codex 0\.173\.0.*600 s/);
     expect(await failedRun(agentDocker())).toMatch(
-      /Failed at installing Codex 0\.173\.0.*has no /,
+      /Failed at installing Codex 0\.173\.0.*depot configure-docker --uninstall/,
     );
     expect(await failedRun(agentDocker({ free: 19e9 }))).toMatch(
       /Failed at create.*19 GB free/,
@@ -839,7 +831,7 @@ describe('removeSupersededAgentImages', () => {
             ? { ...OK, exitCode: 1, stderr: 'npm error 404\n' }
             : store.run(args, opts),
       }),
-    ).rejects.toThrow(/npm error 404$/);
+    ).rejects.toThrow(/docker build exit 1/);
     expect(refs(store)).toEqual([SANDBOX, v1]);
 
     const refused = fakeDocker([

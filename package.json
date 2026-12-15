@@ -1,6 +1,6 @@
 {
   "name": "@devtune/agentpicks",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "description": "Test coding agents such as Claude Code and Codex on your machine or in CI: read picks, run success checks and working calls, and upload runs to DevTune for Pick, Success and Stay rates",
   "license": "Apache-2.0",
   "keywords": [
@@ -41,6 +41,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./releases": "./src/release/agent-releases.mts",
+    "./opencode-packages": "./src/run/opencode-packages.mts",
     "./vendor-builds": "./src/run/vendor-builds.mts",
     "./sandbox/docker": "./src/sandbox/docker.ts",
     "./setup/rules": "./src/setup/rules.ts",

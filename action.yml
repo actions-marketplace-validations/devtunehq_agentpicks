@@ -36,7 +36,7 @@ inputs:
     required: false
     default: 'false'
   agent-version:
-    description: The version install-agent installs. latest is each agent's latest release, looked up when the job runs, so a later job can install a newer one. To pin, set the release version to install; a version names one agent's release, so a job file that lists several agents needs agent set with it. Antigravity CLI and Muse Code install only a build whose vendor publishes a SHA-256, which for Muse Code is its muse-stable release or the version agentpicks pins.
+    description: The version install-agent installs. OpenCode 1.x uses opencode-ai and 2.x or later uses @opencode/cli. latest is each agent's latest release, looked up when the job runs, so a later job can install a newer one. To pin, set the release version to install; a version names one agent's release, so a job file that lists several agents needs agent set with it. Antigravity CLI and Muse Code install only a build whose vendor publishes a SHA-256, which for Muse Code is its muse-stable release or the version agentpicks pins.
     required: false
     default: latest
   model:

@@ -8,20 +8,16 @@
  */
 import { resolve } from 'node:path';
 
-import { z } from 'zod';
-
-import { lockedStarter } from '../assets/locked-starter';
-import type { LockedStarter } from '../locks/locked-files';
-import {
-  AGENT_NPM_PACKAGES,
-  isBinaryAgent,
-  type VersionedAgent,
-} from '../run/agent-version';
+import { agentNpmPackage, isBinaryAgent } from '../run/agent-version';
 import { ANTIGRAVITY_LOCK } from '../run/antigravity-lock';
 import { MUSE_CODE_AARCH64_LOCK, MUSE_CODE_LOCK } from '../run/muse-code-lock';
-import { OPENCODE_LOCK } from '../run/opencode-lock';
 import { formatProblem, readSetupFile } from '../setup/files';
-import { binaryRelease, type Fetch, npmVersion } from './agent-releases';
+import {
+  binaryRelease,
+  type Fetch,
+  lockedNpmVersion,
+  npmVersion,
+} from './agent-releases';
 import { refuseRenamedFlag, UsageError } from './errors';
 import type { HostIo } from './host';
 import { agentpicksInvocation } from './invocation';
@@ -29,41 +25,9 @@ import type { CliContext } from './main';
 import { SELF_RUN_AGENTS } from './self-run-agents';
 import { jsonText } from './terminal-text';
 
-/** The committed lock each npm agent is installed from in the sandbox. */
-function npmLock(agent: VersionedAgent): LockedStarter {
-  switch (agent) {
-    case 'claude_code':
-    case 'codex':
-      return lockedStarter('agent-tools');
-    case 'opencode':
-      return OPENCODE_LOCK;
-    case 'pi':
-      return lockedStarter('pi-tools');
-  }
-}
-
-const lockPackageJson = z.object({
-  dependencies: z.record(z.string(), z.string()),
-});
-
-/** The version of `agent`'s npm package that its committed lock's package.json names. */
-export function lockedNpmVersion(agent: VersionedAgent): string {
-  const name = AGENT_NPM_PACKAGES[agent].package;
-  const file = npmLock(agent).files.find(
-    (entry) => entry.path === 'package.json',
-  );
-  const version =
-    file && 'text' in file
-      ? lockPackageJson.parse(JSON.parse(file.text)).dependencies[name]
-      : undefined;
-  if (!version) throw new Error(`The ${agent} lock names no ${name} version.`);
-  return version;
-}
-
 /**
- * The install `agent-install` prints: `npm`, the package spec to install globally; or `url` and `sha256`, the
- * download to check, with `extract` naming the file to take from it when it is a .tar.gz, and with `--version`, its
- * `size` in bytes. `command` is the name the agent is run by.
+ * The install `agent-install` prints: `npm`, the package spec to install globally, or a download's `url`, `size` in
+ * bytes and `sha256`, with `extract` naming the file to take from a .tar.gz. `command` is the name the agent is run by.
  */
 export type AgentInstall = {
   agent: string;
@@ -71,7 +35,7 @@ export type AgentInstall = {
   command: string;
 } & (
   | { npm: string }
-  | { url: string; size?: number; sha256: string; extract?: string }
+  | { url: string; size: number; sha256: string; extract?: string }
 );
 
 /** Each binary agent's pinned build, by the CPU `uname -m` names, and the file a .tar.gz download holds it as. */
@@ -120,7 +84,7 @@ export function agentInstall(
     return {
       ...named,
       version,
-      npm: `${AGENT_NPM_PACKAGES[agent.kind].package}@${version}`,
+      npm: `${agentNpmPackage(agent.kind, version)}@${version}`,
     };
   }
   const builds = BINARY_BUILDS[agent.kind];
@@ -129,11 +93,12 @@ export function agentInstall(
     throw new UsageError(
       `${agent.name} ${builds.version} is locked for Linux on x86-64 or arm64, and this machine is ${io.platform} on ${io.arch}. Run it on a Linux machine.`,
     );
-  const { url, sha256 } = builds[cpu];
+  const { url, size, sha256 } = builds[cpu];
   return {
     ...named,
     version: builds.version,
     url,
+    size,
     sha256,
     ...(builds.extract && { extract: builds.extract }),
   };
@@ -158,7 +123,7 @@ export async function agentInstallAt(
     return {
       ...named,
       version: found,
-      npm: `${AGENT_NPM_PACKAGES[agent.kind].package}@${found}`,
+      npm: `${agentNpmPackage(agent.kind, found)}@${found}`,
     };
   }
   const cpu = linuxCpu(io);

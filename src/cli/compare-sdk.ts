@@ -12,14 +12,12 @@ import {
   sdkRelease,
   type SdkPackage,
 } from '../run/sdk-package';
-import {
-  DOCKER_SANDBOX_MIN_FREE_BYTES,
-  DockerAddressPoolError,
-  DockerDiskSpaceError,
-  DockerRequiredError,
-} from '../sandbox/docker';
-import { UnsupportedArchitectureError } from '../sandbox/platform';
 import { PACKAGE_NAME_MAX_LENGTH } from '../setup/rules';
+import {
+  DockerSetupError,
+  knownDockerFailure,
+  type DockerStep,
+} from './docker-setup';
 import { parseArgsError, UsageError } from './errors';
 import { RUNNER } from './help';
 import type { CliContext } from './main';
@@ -70,22 +68,6 @@ function options(argv: string[], ctx: CliContext) {
   return { name, baseline, release, candidate, check, json };
 }
 
-// Docker errors can include raw daemon, image builder or container output.
-function dockerAdvice(error: unknown) {
-  if (error instanceof DockerRequiredError)
-    return 'Check that Docker is installed and the daemon is running.';
-  if (error instanceof DockerDiskSpaceError)
-    return `Docker needs at least ${DOCKER_SANDBOX_MIN_FREE_BYTES / 1e9} GB of free disk space.`;
-  if (error instanceof UnsupportedArchitectureError)
-    return 'Use a Docker host with an x86_64 or arm64 processor.';
-  if (error instanceof DockerAddressPoolError)
-    return (
-      'Docker has no free network address pool. ' +
-      DockerAddressPoolError.remedy
-    );
-  return null;
-}
-
 export async function compareSdkCommand(argv: string[], ctx: CliContext) {
   const args = options(argv, ctx);
   const stop = new AbortController();
@@ -100,6 +82,7 @@ export async function compareSdkCommand(argv: string[], ctx: CliContext) {
   }[] = [];
   let checkSha256: string | undefined;
   let stage = 'check';
+  let dockerStep: DockerStep | undefined;
   let reason: string | undefined;
   process.on('SIGINT', cancel);
   process.on('SIGTERM', cancel);
@@ -132,11 +115,14 @@ export async function compareSdkCommand(argv: string[], ctx: CliContext) {
       ]);
     }
     stage = 'Docker';
+    dockerStep = 'version';
     const access = docker(ctx);
     await access.version();
     stage = 'Docker platform';
+    dockerStep = 'platform';
     const platform = await access.platform();
     stage = 'Docker sandbox image';
+    dockerStep = 'setup';
     const image = await ensureSandboxImage({
       version: RUNNER.version,
       platform,
@@ -146,16 +132,17 @@ export async function compareSdkCommand(argv: string[], ctx: CliContext) {
       run: access.run,
       build: access.build,
       signal: stop.signal,
-      notice: () =>
-        ctx.err('Could not pull the sandbox image. Building it locally.'),
+      notice: ctx.err,
     });
     const provider = access.provider(image.tag, {});
     for (const [arm, sdk] of arms) {
       stage = `${arm} Docker setup`;
+      dockerStep = 'setup';
       stop.signal.throwIfAborted();
       const box = await provider.create({ timeoutMin: 13, check: true });
       try {
         stage = arm;
+        dockerStep = undefined;
         const result = await checkSdk(box, sdk, check, stop.signal, access.run);
         if (rows[0] && rows[0].image !== result.image)
           throw new SdkCheckError('Sandbox images differ');
@@ -172,13 +159,18 @@ export async function compareSdkCommand(argv: string[], ctx: CliContext) {
     }
     stop.signal.throwIfAborted();
   } catch (error) {
-    const advice = dockerAdvice(error);
+    const advice =
+      knownDockerFailure(error)?.message ??
+      (dockerStep && new DockerSetupError(dockerStep).message);
     const message =
       error instanceof SdkInputError || error instanceof SdkCheckError
         ? error.message
         : (advice ?? 'Could not complete verification');
-    reason = stop.signal.aborted ? 'Cancelled' : stage + ' — ' + message;
-    if (args.json && advice && !stop.signal.aborted) ctx.err(reason);
+    reason = stop.signal.aborted
+      ? 'Cancelled'
+      : stage + (args.json ? ' — ' : ': ') + message;
+    if (args.json && advice && !stop.signal.aborted)
+      ctx.err(`${stage}: ${advice}`);
   } finally {
     process.off('SIGINT', cancel);
     process.off('SIGTERM', cancel);
@@ -198,13 +190,9 @@ export async function compareSdkCommand(argv: string[], ctx: CliContext) {
       ctx.out(
         `${row.arm} ${args.name}@${row.version} ${row.passed ? 'passed' : 'failed'} ${row.integrity}`,
       );
-    ctx.out(
-      reason
-        ? 'Unmeasured — ' + reason
-        : passed
-          ? 'Integration check passed'
-          : 'Integration check failed',
-    );
+    if (reason) ctx.err('Unmeasured: ' + reason);
+    else
+      ctx.out(passed ? 'Integration check passed' : 'Integration check failed');
   }
   if (stop.signal.aborted) return 130;
   if (passed === null) return 2;

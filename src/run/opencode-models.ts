@@ -340,6 +340,22 @@ export const OPENCODE_MODELS = {
         cost: { input: 0.3, output: 1.2, cache_read: 0.007 },
         canonical_model_id: 'deepseek/deepseek-v4.1-flash-1017',
       }),
+      'deepseek/deepseek-v4.1-flash-1214': model({
+        id: 'deepseek/deepseek-v4.1-flash-1214',
+        name: 'DeepSeek V4.1 Flash 1214',
+        description:
+          'December 14 update of DeepSeek V4.1 Flash with improved long-horizon agentic tasks, computer use, and project building',
+        family: 'deepseek-flash',
+        reasoning_options: [{ type: 'effort', values: EFFORT_4 }],
+        temperature: true,
+        knowledge: '2025-05',
+        release_date: '2026-12-14',
+        modalities: TEXT_IMAGE,
+        open_weights: true,
+        limit: { context: 1048576, output: 262144 },
+        cost: { input: 0.3, output: 1.2, cache_read: 0.007 },
+        canonical_model_id: 'deepseek/deepseek-v4.1-flash-1214',
+      }),
       'deepseek/deepseek-v4-pro-0813': model({
         id: 'deepseek/deepseek-v4-pro-0813',
         name: 'DeepSeek V4 Pro 0813',

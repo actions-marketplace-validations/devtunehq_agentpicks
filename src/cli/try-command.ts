@@ -121,13 +121,17 @@ async function readyAgent(ctx: CliContext, requested: string[] | null) {
   const allowed = requested ?? agents.readyAgents;
   const agent = allowed.find((name) => agents.readyAgents.includes(name));
   for (const check of checks) {
-    const prerequisite = ['node', 'docker', 'docker-disk'].includes(
-      check.check,
-    );
+    const imageProblem =
+      check.check === 'sandbox-image' && check.status !== 'ok';
+    const prerequisite =
+      imageProblem || ['node', 'docker', 'docker-disk'].includes(check.check);
     if (!prerequisite && !(check.check === 'agent' && !agent)) continue;
     ctx.out(check.summary);
     // The preview already prints Docker's disk requirement when doctor couldn't measure it.
-    if (check.fix && (check.status === 'fail' || check.check === 'agent'))
+    if (
+      check.fix &&
+      (imageProblem || check.status === 'fail' || check.check === 'agent')
+    )
       ctx.out(check.fix);
   }
   for (const definition of SELF_RUN_AGENTS) {

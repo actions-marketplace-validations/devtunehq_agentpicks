@@ -8,6 +8,7 @@ import { z } from 'zod';
 
 import { DOCKER_SANDBOX_LABEL, type DockerResult } from '../sandbox/docker';
 import type { SandboxPlatform } from '../sandbox/platform';
+import { dockerFailure } from './docker-setup';
 import type { DoctorCheck } from './doctor';
 import { RUNNER } from './help';
 import type { HostIo } from './host';
@@ -21,13 +22,12 @@ import {
 import {
   parseSandboxImage,
   publishedDigest,
+  pullCommand,
+  pullDisabled,
+  sandboxInputs,
   sandboxImageReuse,
-  type PinnedImage,
 } from './sandbox-image';
 import { SELF_RUN_AGENTS } from './self-run-agents';
-
-/** Every platform a sandbox image is built for. */
-const PLATFORMS: SandboxPlatform[] = ['linux/amd64', 'linux/arm64'];
 
 // The two-agent review used about 9 GB with build cache. Its images alone used about 5 GB.
 const CLEANUP_BYTES = 5e9;
@@ -78,51 +78,66 @@ export function sandboxImageCheck({
   inspect,
   bytes,
   invocation,
-  pin,
-  recipeFor,
-  noPull,
+  dockerfileDir,
+  io,
 }: {
   platform: SandboxPlatform | null;
   inspect: DockerResult;
   /** The image's unpacked size; null when Docker didn't report it. */
   bytes: number | null;
   invocation: string;
-  pin: PinnedImage | null;
-  /** The recipe this version builds for a platform; null when unknown. */
-  recipeFor: (platform: SandboxPlatform) => string | null;
-  noPull: boolean;
+  dockerfileDir: string;
+  io: Pick<HostIo, 'env' | 'readFile'>;
 }): DoctorCheck {
   const tag = sandboxImageTag(RUNNER.version);
+  const unknown = { tag, built: null, sizeBytes: null, source: null };
   const missing =
     inspect.exitCode !== 0 && /no such image/i.test(inspect.stderr);
-  if (inspect.exitCode !== 0 && !missing)
+  const image = parseSandboxImage(inspect.stdout);
+  const unchecked: DoctorCheck = {
+    check: 'sandbox-image',
+    status: 'warn',
+    summary: `Sandbox image ${tag}: couldn't check`,
+    fix: `Check docker info and docker context ls, then run ${invocation} doctor again.`,
+    data: unknown,
+  };
+  if (!platform) return unchecked;
+  let inputs;
+  try {
+    inputs = sandboxInputs(dockerfileDir, platform, io.readFile);
+  } catch (error) {
     return {
       check: 'sandbox-image',
-      status: 'warn',
-      summary: `Sandbox image ${tag}: couldn't check`,
-      fix: `Run ${invocation} doctor again; if it still fails, run docker version or restart Docker.`,
-      data: { tag, built: null, sizeBytes: null, source: null },
+      status: 'fail',
+      summary: `Sandbox image ${tag}: could not check the installed package`,
+      fix: dockerFailure(error, 'recipe').message,
+      data: unknown,
     };
+  }
+  const { pin, context } = inputs;
+  if (!missing && (inspect.exitCode !== 0 || !image.platform.includes('/')))
+    return unchecked;
+  const noPull = pullDisabled(io.env);
   const firstRun = noPull
-    ? 'first run builds it; AGENTPICKS_NO_PULL is set'
+    ? 'first run builds it locally with AGENTPICKS_NO_PULL set'
     : pin
-      ? 'first run pulls it from ghcr.io'
+      ? 'first run tries ghcr.io, then a local build if needed'
       : 'first run builds it';
   const unusable = (state: string): DoctorCheck => ({
     check: 'sandbox-image',
     status: 'ok',
     summary: `Sandbox image ${tag}: ${state} (${firstRun})`,
+    details:
+      pin && !noPull
+        ? `To check the download separately, run ${pullCommand(pin, platform)}`
+        : undefined,
     data: { tag, built: false, sizeBytes: null, source: null },
   });
   if (missing) return unusable('not on this machine yet');
-  const image = parseSandboxImage(inspect.stdout);
-  if (platform !== null && image.platform !== platform)
+  if (image.platform !== platform)
     return unusable(`not on this machine for ${platform} yet`);
-  // With Docker's platform unknown, the image's own is the one `run` would compare it with.
-  const own = platform ?? PLATFORMS.find((p) => p === image.platform);
-  const recipe = own ? recipeFor(own) : null;
-  if (sandboxImageReuse(image, platform, pin, recipe) === null)
-    return unusable("the image with this tag isn't this version's");
+  if (sandboxImageReuse(image, platform, pin, context.recipe) === null)
+    return unusable('could not verify the digest or recipe for this tag');
   const digest = publishedDigest(image);
   const size = bytes === null ? '' : `, ${gb(bytes)}`;
   return {

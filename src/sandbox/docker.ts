@@ -61,6 +61,14 @@ export const DOCKER_SANDBOX_DISK_POLL_MS = 5000;
 /** Refuses a sandbox because Docker's data filesystem has too little free space. */
 export class DockerDiskSpaceError extends Error {
   override readonly name = 'DockerDiskSpaceError';
+
+  readonly step = 'disk';
+
+  constructor(free: number, required: number, env: HostIo['env']) {
+    super(
+      `Docker's disk has ${gb(free)} free, and a sandbox needs ${gb(required)}. ${dockerDiskSpaceFix(env)}`,
+    );
+  }
 }
 
 /** How to free space on Docker's disk when a sandbox doesn't have enough room. */
@@ -90,9 +98,7 @@ export function assertFreeSpace(
       `reading free disk space in ${where} failed: ${df.stderr.trim()}`,
     );
   if (Number(free) < minFree)
-    throw new DockerDiskSpaceError(
-      `Docker's disk has ${gb(Number(free))} free, and a sandbox needs ${gb(minFree)}. ${dockerDiskSpaceFix(env)}`,
-    );
+    throw new DockerDiskSpaceError(Number(free), minFree, env);
 }
 
 /** Refuses a self-run because Docker is missing or not running. */

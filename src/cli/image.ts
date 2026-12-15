@@ -2,14 +2,13 @@
  * ABOUTME: The agent images a self-run starts from, and what the sandbox image's own step (`sandbox-image.ts`) shares
  * with them: images are labelled `dev.devtune.agentpicks` so the runner can find its own, and other runner versions'
  * images are removed once this version's sandbox image is in place. A build whose tag doesn't land in this machine's
- * Docker (a remote builder such as Depot kept it) is refused. Each agent's image is the sandbox image with one agent
+ * Docker is refused. Each agent's image is the sandbox image with one agent
  * CLI at one version installed, built in a step of its own before the agent's first run and reused by every later
  * run; building it removes the agent's other images on the same sandbox image tag that no container uses.
  * `cleanupDocker` removes every labelled container, its network, expired orphan networks and labelled images,
  * then the build cache the sandbox and agent images' builds left. Also states what a run needs from Docker, from the
  * provider's limits.
  */
-import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -20,7 +19,7 @@ import {
   AGENT_IMAGE_INSTALL_SH,
   agentImageAssets,
 } from '../assets/sandbox-assets';
-import { overlayVersion } from '../run/agent-version';
+import { isBinaryAgent, overlayVersion } from '../run/agent-version';
 import { SETUP_TIMEOUT_SEC } from '../run/limits';
 import {
   SANDBOX_IMAGE_STEPS,
@@ -34,7 +33,6 @@ import {
   DOCKER_SANDBOX_MEMORY,
   DOCKER_SANDBOX_MIN_FREE_BYTES,
   DOCKER_SANDBOX_NETWORK_LABEL,
-  DockerRequiredError,
   docker,
   FREE_SPACE_COMMAND,
   type DockerResult,
@@ -48,8 +46,8 @@ import {
   removeSupersededAgentImages,
 } from './agent-image-removal';
 import type { HostAgent } from './discover';
+import { builderAdvice, dockerFailure, DockerSetupError } from './docker-setup';
 import { hostIo, type HostIo } from './host';
-import { agentpicksInvocation } from './invocation';
 import {
   agentStages,
   type RunProgress,
@@ -72,20 +70,10 @@ export type DockerRun = (
   },
 ) => Promise<DockerResult>;
 
-/**
- * Builds an image; resolves to the exit code and Docker's output, which with `stream` goes to this process's stderr as
- * it comes instead (`output` is then empty). `timeoutMs` and `signal` stop the build as `DockerRun` does, resolving
- * -1. Injectable for tests.
- */
+/** Only the exit status of a build is safe to report. */
 export type DockerBuild = (
-  args: string[],
-  options?: {
-    stream?: boolean;
-    timeoutMs?: number;
-    signal?: AbortSignal;
-    env?: Record<string, string>;
-  },
-) => Promise<{ exitCode: number; output: string }>;
+  ...args: Parameters<DockerRun>
+) => Promise<Pick<DockerResult, 'exitCode'>>;
 
 /**
  * What `docker build` needs added to its environment on this machine: nothing when Docker's buildx plugin answers,
@@ -98,22 +86,6 @@ export async function builderEnv(
 ): Promise<Record<string, string> | undefined> {
   const buildx = await run(['buildx', 'version']);
   return buildx.exitCode === 0 ? undefined : { DOCKER_BUILDKIT: '0' };
-}
-
-/** How many of a failed build's last output lines its error shows, and in at most how many characters. */
-const BUILD_TAIL_LINES = 40;
-const BUILD_TAIL_CHARS = 1200;
-
-/**
- * What follows `failed (docker build exit N)` in a failed build's error: where Docker's output went with `verbose`,
- * else its last lines, short enough that a run's error (cut at 1500 characters) still ends with them.
- */
-export function buildFailure(verbose: boolean, output: string): string {
-  if (verbose) return "; Docker's output is above.";
-  const lines = output.trimEnd().split('\n').slice(-BUILD_TAIL_LINES);
-  while (lines.length > 1 && lines.join('\n').length > BUILD_TAIL_CHARS)
-    lines.shift();
-  return `. The end of Docker's output:\n${lines.join('\n').slice(-BUILD_TAIL_CHARS)}`;
 }
 
 export function sandboxImageTag(version: string): string {
@@ -188,9 +160,9 @@ export function agentImageProvider({
         return ensureAgentImage({
           ...image,
           removeOthers,
-          stage: (label, options) => {
+          stage: (label) => {
             building = true;
-            stage(label, options);
+            stage(label);
             for (const each of waiting) each(waitingLabel);
             waiting.clear();
           },
@@ -243,26 +215,17 @@ export async function ensureAgentImage({
   stage,
   env,
   run = docker,
-  build = dockerBuild,
   signal,
-  verbose = false,
   removeOthers = true,
 }: {
   sandbox: string;
   agent: Pick<HostAgent, 'kind' | 'name' | 'sandboxVersion'>;
   platform: SandboxPlatform;
-  /**
-   * Starts the run's progress stage for the install, which shows only when it builds; with `verbose`, `streamed`, so
-   * it prints before Docker's output.
-   */
+  /** Starts the install stage only when the image needs building. */
   stage: RunProgress['stage'];
   env?: HostIo['env'];
   run?: DockerRun;
-  /** Runs the build with `verbose`, which streams Docker's output; without it the build goes through `run`. */
-  build?: DockerBuild;
   signal?: AbortSignal;
-  /** Streams Docker's output to stderr, as the sandbox image build does with --verbose. */
-  verbose?: boolean;
   /** Removes the agent's other images on `sandbox` once this one is built (`removeSupersededAgentImages`). */
   removeOthers?: boolean;
 }): Promise<string> {
@@ -275,25 +238,28 @@ export async function ensureAgentImage({
     run,
   });
   if (await imageFor(tag, platform, run)) return tag;
-  assertFreeSpace(
-    await run([
-      'run',
-      '--rm',
-      '--pull',
-      'never',
-      '--platform',
-      platform,
-      sandbox,
-      ...FREE_SPACE_COMMAND,
-    ]),
-    `a container from ${sandbox}`,
-    undefined,
-    env,
-  );
-  // With --verbose, Docker's own output is the progress, on stderr, where a status line would garble it.
-  stage(agentStages.installing(agent.name, agent.sandboxVersion), {
-    streamed: verbose,
-  });
+  try {
+    assertFreeSpace(
+      await run([
+        'run',
+        '--rm',
+        '--pull',
+        'never',
+        '--platform',
+        platform,
+        sandbox,
+        ...FREE_SPACE_COMMAND,
+      ]),
+      `a container from ${sandbox}`,
+      undefined,
+      env,
+    );
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw dockerFailure(error, 'setup');
+  }
+  signal?.throwIfAborted();
+  stage(agentStages.installing(agent.name, agent.sandboxVersion));
   const context = mkdtempSync(join(tmpdir(), 'agentpicks-agent-image-'));
   try {
     writeFileSync(join(context, 'Dockerfile'), dockerfile);
@@ -312,40 +278,62 @@ export async function ensureAgentImage({
       tag,
       context,
     ];
-    const env = await builderEnv(run);
-    const limits = {
-      timeoutMs: SETUP_TIMEOUT_SEC * 1000,
-      signal,
-      ...(env ? { env } : {}),
-    };
-    const built = verbose
-      ? await build(args, { ...limits, stream: true })
-      : await run(args, limits).then((r) => ({
-          exitCode: r.exitCode,
-          output: r.stdout + r.stderr,
-        }));
-    signal?.throwIfAborted();
-    if (await imageFor(tag, platform, run)) {
-      // Only once this image is in place, so a failed build leaves the agent's older images.
-      if (removeOthers)
-        await removeSupersededAgentImages(sandbox, agent.kind, tag, run);
-      return tag;
+    let exitCode: number | undefined;
+    let verified: boolean;
+    try {
+      const env = await builderEnv(run);
+      signal?.throwIfAborted();
+      const built = await run(args, {
+        timeoutMs: SETUP_TIMEOUT_SEC * 1000,
+        signal,
+        ...(env ? { env } : {}),
+      });
+      exitCode = built.exitCode;
+      signal?.throwIfAborted();
+      verified = await imageFor(tag, platform, run);
+    } catch {
+      signal?.throwIfAborted();
+      throw agentBuildFailure(agent, exitCode, tag, platform);
     }
-    // An interrupt during that inspect is the interrupt, not a failed install.
     signal?.throwIfAborted();
-    const installing = `Installing ${agent.name} ${agent.sandboxVersion} into the image ${tag}`;
-    if (built.exitCode === -1)
-      throw new SandboxSetupError(
-        `${installing} took longer than ${SETUP_TIMEOUT_SEC} s, so docker build was stopped${buildFailure(verbose, built.output)}`,
-      );
-    if (built.exitCode !== 0)
-      throw new SandboxSetupError(
-        `${installing} failed (docker build exit ${built.exitCode})${buildFailure(verbose, built.output)}`,
-      );
-    throw new SandboxSetupError(remoteBuilderMessage(tag, platform));
+    if (!verified) throw agentBuildFailure(agent, exitCode, tag, platform);
+    // Only once this image is in place, so a failed build leaves the agent's older images.
+    if (removeOthers)
+      await removeSupersededAgentImages(sandbox, agent.kind, tag, run);
+    return tag;
   } finally {
     rmSync(context, { recursive: true, force: true });
   }
+}
+
+/** Docker diagnostics can contain credentials. Only the outcome determines what the run reports. */
+function agentBuildFailure(
+  agent: Pick<HostAgent, 'kind' | 'name' | 'sandboxVersion'>,
+  exitCode: number | undefined,
+  tag: string,
+  platform: SandboxPlatform,
+) {
+  const installing = `Installing ${agent.name} ${agent.sandboxVersion} into the image ${tag}`;
+  if (exitCode === undefined)
+    return new SandboxSetupError(
+      `${installing} failed. Could not complete docker build. Check docker version and docker context ls, then retry.`,
+    );
+  // Docker also reports -1 for a client killed by a signal. State the limit without guessing the cause.
+  if (exitCode === -1)
+    return new SandboxSetupError(
+      `${installing} stopped without an exit code (docker build timeout ${SETUP_TIMEOUT_SEC} s). Check the builder's network access and retry.`,
+    );
+  if (exitCode !== 0) {
+    const source = isBinaryAgent(agent.kind)
+      ? "the vendor's Linux download"
+      : 'the npm package and its dependencies';
+    return new SandboxSetupError(
+      `${installing} failed (docker build exit ${exitCode}). Check Docker's free disk space and the builder's network access to ${source}. If it still fails, try a different supported version of ${agent.name} on this machine.`,
+    );
+  }
+  return new SandboxSetupError(
+    `docker build finished, but Docker could not verify ${tag} for ${platform}. ${builderAdvice}`,
+  );
 }
 
 /**
@@ -364,10 +352,7 @@ async function agentImageRecipe({
   run: DockerRun;
 }) {
   const base = await run(['image', 'inspect', '--format', '{{.Id}}', sandbox]);
-  if (base.exitCode !== 0)
-    throw new Error(
-      `inspecting the sandbox image ${sandbox} failed: ${base.stderr.trim()}`,
-    );
+  if (base.exitCode !== 0) throw new DockerSetupError('inspect');
   // A self-run installs the version the agent reports here over its pin, unless that is the pin.
   const architecture = sandboxArchitecture(platform);
   const agentVersion = overlayVersion(agent.kind, agent.sandboxVersion);
@@ -414,14 +399,6 @@ async function imageFor(
     tag,
   ]);
   return inspect.exitCode === 0 && inspect.stdout.trim() === platform;
-}
-
-/** Why a run can't start after a build that left no `tag` for `platform` in this machine's Docker. */
-export function remoteBuilderMessage(
-  tag: string,
-  platform: SandboxPlatform,
-): string {
-  return `docker build finished, but this machine's Docker has no ${tag} for ${platform}, so no run can start. The build went to a builder that keeps its images elsewhere, such as Depot after depot configure-docker. Run depot configure-docker --uninstall, or docker buildx use default, then run ${agentpicksInvocation()} again.`;
 }
 
 /**
@@ -734,59 +711,4 @@ async function removeImages(
     if (!image.ref.includes('<none>') && !named.has(image.id))
       named.set(image.id, image.ref);
   return [...new Set(images.map((image) => named.get(image.id) ?? image.id))];
-}
-
-/**
- * `docker <args>`, with `env` added to this process's environment: with `stream`, Docker's own output goes to this
- * process's stderr, and `timeoutMs` or `signal` kills the client's process group as `docker` does; without it,
- * `docker` runs it and keeps the output.
- */
-export function dockerBuild(
-  args: string[],
-  { stream = false, timeoutMs, signal, env }: Parameters<DockerBuild>[1] = {},
-): Promise<{ exitCode: number; output: string }> {
-  if (!stream)
-    return docker(args, { timeoutMs, signal, env }).then((r) => ({
-      exitCode: r.exitCode,
-      output: r.stdout + r.stderr,
-    }));
-  return new Promise((resolve, reject) => {
-    const child = spawn('docker', args, {
-      stdio: ['ignore', process.stderr, process.stderr],
-      env: env ? { ...process.env, ...env } : process.env,
-      detached: true,
-    });
-    let stopped = false;
-    const stop = () => {
-      stopped = true;
-      try {
-        if (child.pid === undefined) child.kill('SIGKILL');
-        else process.kill(-child.pid, 'SIGKILL');
-      } catch {
-        // The group already exited.
-      }
-    };
-    const timer =
-      timeoutMs === undefined ? undefined : setTimeout(stop, timeoutMs);
-    if (signal?.aborted) stop();
-    else signal?.addEventListener('abort', stop, { once: true });
-    const done = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', stop);
-    };
-    child.on('error', (error: NodeJS.ErrnoException) => {
-      done();
-      reject(
-        error.code === 'ENOENT'
-          ? new DockerRequiredError(
-              'agentpicks requires Docker, and no docker command is on PATH. Install Docker and try again.',
-            )
-          : error,
-      );
-    });
-    child.on('close', (code) => {
-      done();
-      resolve({ exitCode: stopped ? -1 : (code ?? 1), output: '' });
-    });
-  });
 }

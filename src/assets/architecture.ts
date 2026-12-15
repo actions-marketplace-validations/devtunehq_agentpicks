@@ -4,6 +4,8 @@
  * aarch64 sandbox gets the same scripts with each pinned x86_64 download swapped for the
  * aarch64 build of the same version, checksum-pinned the same way.
  */
+import { opencodePackages } from '@devtune/agentpicks/opencode-packages';
+
 import { type AgentPins, CODE_AGENT_PINS } from '../run/agent-pins';
 import type { SandboxPlatform } from '../sandbox/platform';
 
@@ -24,9 +26,13 @@ export function sandboxArchitecture(
  * (INSTALL_MUSE_CODE_SH).
  */
 function aarch64Builds(
-  pins: Pick<AgentPins, 'antigravity' | 'museCode' | 'museCodeAarch64'>,
+  pins: Pick<
+    AgentPins,
+    'antigravity' | 'museCode' | 'museCodeAarch64' | 'opencode'
+  >,
 ): readonly (readonly [string, string])[] {
   const { antigravity, museCode, museCodeAarch64 } = pins;
+  const { x64, arm64 } = opencodePackages(pins.opencode.version);
   return [
     [
       'node-v$NODE_VERSION-linux-x64.tar.gz" /tmp/node.tgz \\\n  eb6728e77c576a35162c122c45ccadf224d89ff00abc8dae46cc2897c6002d7c',
@@ -40,10 +46,7 @@ function aarch64Builds(
       'mitmproxy-12.2.3-linux-x86_64.tar.gz',
       'mitmproxy-12.2.3-linux-aarch64.tar.gz',
     ],
-    [
-      'node_modules/opencode-linux-x64-baseline/bin/opencode',
-      'node_modules/opencode-linux-arm64/bin/opencode',
-    ],
+    [`node_modules/${x64}/bin/opencode`, `node_modules/${arm64}/bin/opencode`],
     [antigravity.url, antigravity.aarch64.url],
     [`= ${antigravity.size}\n`, `= ${antigravity.aarch64.size}\n`],
     [antigravity.sha256, antigravity.aarch64.sha256],
@@ -59,7 +62,7 @@ export function forArchitecture(
   architecture: SandboxArchitecture,
   pins: Pick<
     AgentPins,
-    'antigravity' | 'museCode' | 'museCodeAarch64'
+    'antigravity' | 'museCode' | 'museCodeAarch64' | 'opencode'
   > = CODE_AGENT_PINS,
 ): string {
   if (architecture === 'x86_64') return text;

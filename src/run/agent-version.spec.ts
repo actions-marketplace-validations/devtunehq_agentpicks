@@ -44,6 +44,29 @@ recordVerifiedRelease('antigravity', AGY);
 recordVerifiedRelease('muse_code', MUSE);
 
 describe('agentVersionInstallScript', () => {
+  it.each([
+    ['1.19.6', 'opencode-ai', '@opencode-ai/plugin', '--dir "$APP"'],
+    ['2.5.1', '@opencode/cli', '@opencode/plugin', '--standalone'],
+  ] as const)(
+    'installs and launches the host OpenCode %s with its matching plugin',
+    (version, cli, plugin, flag) => {
+      const install = agentVersionInstallScript('opencode', version);
+      expect(install).toContain(`'${cli}@${version}' '${plugin}@${version}'`);
+      expect(install).toContain(
+        'ln -sfn $S/agent-version/node_modules $S/opencode-home/config/opencode/node_modules',
+      );
+      const run = buildSandboxAssets(
+        findEnvironment('nextjs')!,
+        { earlyStop: CATEGORY_EARLY_STOP['error-tracking']! },
+        'opencode',
+        { agentVersion: version },
+      ).find((file) => file.path.endsWith('/run-agent.sh'))!;
+      expect(run.content).toContain(
+        `opencode run ${flag} --format json --auto --model "$MODEL" "$PROMPT"`,
+      );
+    },
+  );
+
   it('installs an npm agent version as it always has', () => {
     expect(agentVersionInstallScript('codex', '0.173.0')).toBe(
       `# Installs @openai/codex 0.173.0 over the pinned agent CLI.

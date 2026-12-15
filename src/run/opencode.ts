@@ -3,10 +3,12 @@
  * the caller has already chosen. Which models a managed run may choose is decided by DevTune's prices,
  * outside this package.
  */
-import { SANDBOX_ROOT, script } from '../assets/script';
+import { opencodePackages } from '@devtune/agentpicks/opencode-packages';
+
+import { SANDBOX_ROOT } from '../assets/script';
 import type { ModelProvider } from './agent-kind';
 
-export const OPENCODE_VERSION = '1.19.6';
+export const OPENCODE_VERSION = '2.4.5';
 const OPENCODE_HOME = `${SANDBOX_ROOT}/opencode-home`;
 const OPENCODE_TOKEN_ENV = 'AGENT_PICKS_MODEL_TOKEN';
 
@@ -83,32 +85,41 @@ export function opencodeProviderEnv(
  * uploads beside it as opencode-tools.tsv.
  */
 export function installOpencodeScript({ version }: { version: string }) {
-  return `${INSTALL_OPENCODE_STEPS}test "$(opencode --version)" = "${version}"\n`;
-}
-
-const INSTALL_OPENCODE_STEPS = script`#!/usr/bin/env bash
+  const { cli, x64, scoped } = opencodePackages(version);
+  return `#!/usr/bin/env bash
 # Install only the committed npm graph, including the platform binary's integrity.
 set -euo pipefail
 S=/opt/agent-picks
 mkdir -p $S/opencode-tools
 unpack $S/opencode-tools $S/opencode-tools.tsv
 (cd $S/opencode-tools && npm ci --ignore-scripts --no-audit --no-fund >/dev/null 2>&1)
-ln -sf $S/opencode-tools/node_modules/opencode-linux-x64-baseline/bin/opencode $S/opencode-tools/node_modules/opencode-ai/bin/opencode.exe
+ln -sf $S/opencode-tools/node_modules/${x64}/bin/opencode $S/opencode-tools/node_modules/${cli}/bin/opencode.exe
 ln -sf $S/opencode-tools/node_modules/.bin/opencode $S/node/bin/opencode
-# OpenCode initializes its config directory with @opencode-ai/plugin. Preseed that
-# directory from the same frozen graph so its startup never resolves dependencies.
-mkdir -p $S/opencode-home/config/opencode
-cp $S/opencode-tools/package.json $S/opencode-tools/package-lock.json $S/opencode-home/config/opencode/
-ln -sfn $S/opencode-tools/node_modules $S/opencode-home/config/opencode/node_modules
+${opencodePreseed('opencode-tools', version)}test "$(opencode --version)" = "${scoped ? 'opencode v' : ''}${version}"
 `;
+}
+
+/** Keep the config plugin at the CLI's version, including when a local run overlays the pin. */
+export function opencodePreseed(
+  source: 'opencode-tools' | 'agent-version',
+  version: string,
+) {
+  const { plugin, scoped } = opencodePackages(version);
+  const comment = scoped
+    ? `# OpenCode 2.x does not need the preseeded ${plugin}.`
+    : `# OpenCode initializes its config directory with ${plugin}. Preseed that
+# directory from the same frozen graph so its startup never resolves dependencies.`;
+  return `${comment}
+mkdir -p $S/opencode-home/config/opencode
+cp $S/${source}/package.json $S/${source}/package-lock.json $S/opencode-home/config/opencode/
+ln -sfn $S/${source}/node_modules $S/opencode-home/config/opencode/node_modules
+`;
+}
 
 /** install-opencode.sh for this code's OpenCode. */
 export const INSTALL_OPENCODE_SH = installOpencodeScript({
   version: OPENCODE_VERSION,
 });
-
-const RUN_OPENCODE_SH = script`  setsid -w bash $S/agent-session.sh $S/agent.sid timeout "$TIMEOUT" opencode run --dir "$APP" --format json --auto --model "$MODEL" "$PROMPT" > $OUT/transcript.jsonl 2> $OUT/agent.err
-  code=$?`;
 
 /** Extends only OpenCode's setup. Its private tool graph stays out of the shared dependency report. */
 export function opencodeSetupScript(base: string): string {
@@ -119,10 +130,15 @@ export function opencodeSetupScript(base: string): string {
 }
 
 /** Extends only OpenCode's launch; the common collector and stop session stay the same. */
-export function opencodeRunScript(base: string): string {
+export function opencodeRunScript(
+  base: string,
+  version: string = OPENCODE_VERSION,
+): string {
+  const launch = `  setsid -w bash $S/agent-session.sh $S/agent.sid timeout "$TIMEOUT" opencode run ${opencodePackages(version).scoped ? '--standalone' : '--dir "$APP"'} --format json --auto --model "$MODEL" "$PROMPT" > $OUT/transcript.jsonl 2> $OUT/agent.err
+  code=$?`;
   return base.replace(
     'else\n  printenv OPENAI_API_KEY',
     () =>
-      `elif [ "$AGENT" = opencode ]; then\n${RUN_OPENCODE_SH}\nelse\n  printenv OPENAI_API_KEY`,
+      `elif [ "$AGENT" = opencode ]; then\n${launch}\nelse\n  printenv OPENAI_API_KEY`,
   );
 }

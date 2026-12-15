@@ -243,7 +243,7 @@ const RUN_REFUSALS = [
 /**
  * Why `run` would refuse an installed agent before its first container (a model it can't run, no usable sign-in, or a
  * version whose vendor build can't be checked), or null when it would launch it. Any other error is thrown. doctor,
- * quick try and init read readiness here; only a binary agent's version other than its pin is looked up.
+ * quick try and init read readiness here; pinned versions need no lookup.
  */
 export async function runRefusal(
   agent: HostAgent,
@@ -251,7 +251,7 @@ export async function runRefusal(
 ): Promise<Error | null> {
   try {
     resolveCredentials(planAgent(agent), io);
-    await checkSandboxVersions([agent], { env: io.env });
+    await checkSandboxVersions([agent], io);
     return null;
   } catch (error) {
     if (

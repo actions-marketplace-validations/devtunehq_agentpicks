@@ -291,6 +291,10 @@ describe.skipIf(skipReason !== null)(
         bundle: true,
         platform: 'node',
         format: 'esm',
+        // Bundled CommonJS dependencies such as yaml require Node built-ins.
+        banner: {
+          js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);",
+        },
         target: 'node20',
         outfile: join(dir, 'repository.mjs'),
         logLevel: 'error',

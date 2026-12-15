@@ -2,10 +2,11 @@
  * ABOUTME: `pnpm --filter @devtune/agentpicks agent-locks:refresh [--dry-run] [--file <path>]`: moves the six agents'
  * pins to each one's latest release and prints each pin's old and new version. Claude Code, Codex and Pi move to
  * npm's latest in their recipes (`AGENT_TOOLS_RECIPE` in src/assets/static-scripts.ts, `PI_TOOLS_RECIPE` in
- * src/run/pi.ts); OpenCode to npm's latest, with its npm lockfile resolved again (src/run/opencode-lock.ts,
- * src/run/opencode.ts); Antigravity CLI to its latest GitHub release and Muse Code to its `muse-stable` channel, with
- * each Linux build's URL, size and SHA-256 (src/run/antigravity-lock.ts, src/run/muse-code-lock.ts). `--file` refreshes
- * only the Claude Code and Codex pins, in the recipe file it names. A maintainer step in a release PR, which the CLI
+ * src/run/pi.ts); OpenCode to the latest pair at least seven days old, with its npm lockfile resolved again
+ * (src/run/opencode-lock.ts, src/run/opencode.ts); Antigravity CLI to its latest GitHub release and Muse Code to
+ * its `muse-stable` channel, with each Linux build's URL, size and SHA-256 (src/run/antigravity-lock.ts,
+ * src/run/muse-code-lock.ts). `--file` refreshes only the Claude Code and Codex pins in the recipe file it names.
+ * A maintainer step in a release PR, which the CLI
  * never imports. It asks every source before it writes, and writes nothing when a source fails, answers with
  * something other than a release, or a file doesn't pin a version exactly where it expects. The sources and the
  * checks each answer passes are agent-releases.mts's, which the hosted Sunday pin refresh asks too. The recipes are what
@@ -34,7 +35,11 @@ import {
   museCodeRelease,
   type MuseCodeRelease,
   NPM_LOCKFILE_ARGS,
-  opencodeRelease,
+  compareReleases,
+  npmReleases,
+  OPENCODE_PACKAGES,
+  opencodeReleases,
+  RELEASE_AGE_MS,
   PI_PACKAGE,
   type PinnedPackage,
   pinsOf,
@@ -68,7 +73,8 @@ export type PinFile = keyof typeof PIN_FILES;
 export type ReleaseSources = {
   npmLatest: (pkg: string) => string;
   json: (url: string) => unknown;
-  npmLockfile: (packageJson: string) => string;
+  npmMetadata: (pkg: string) => unknown;
+  npmLockfile: (packageJson: string, before: string) => string;
 };
 
 /** The latest version of `pkg` on npm, as `npm view` prints it; throws when npm fails. */
@@ -86,17 +92,21 @@ function curlJson(url: string): unknown {
     execFileSync(
       'curl',
       ['-fsSL', '--proto', '=https', '--max-time', '60', '--', url],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] },
+      {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'inherit'],
+        maxBuffer: 64 * 1024 * 1024,
+      },
     ),
   );
 }
 
 /** The package-lock.json npm resolves for `packageJson` from the public registry, without installing or running anything. */
-function npmLockfile(packageJson: string): string {
+function npmLockfile(packageJson: string, before: string): string {
   const dir = mkdtempSync(join(tmpdir(), 'agentpicks-opencode-lock-'));
   try {
     writeFileSync(join(dir, 'package.json'), packageJson);
-    execFileSync('npm', NPM_LOCKFILE_ARGS, {
+    execFileSync('npm', [...NPM_LOCKFILE_ARGS, `--before=${before}`], {
       cwd: dir,
       stdio: ['ignore', 'ignore', 'inherit'],
       timeout: 300_000,
@@ -110,6 +120,7 @@ function npmLockfile(packageJson: string): string {
 const LIVE_SOURCES: ReleaseSources = {
   npmLatest,
   json: curlJson,
+  npmMetadata: (pkg) => curlJson(`https://registry.npmjs.org/${pkg}`),
   npmLockfile,
 };
 
@@ -230,11 +241,25 @@ function opencodeRefresh(read: Read, sources: ReleaseSources): AgentRefresh {
   )[0]![1]!;
   const [packageJson] = opencodeLockTexts(lockSource);
   checkOpencodePins(packageJson, from, 'opencode.ts');
-  const to = opencodeRelease(sources.npmLatest);
-  const changes = [{ name: 'opencode-ai', from, to }];
+  const cutoff = Date.now() - RELEASE_AGE_MS;
+  const [name, pluginName] = OPENCODE_PACKAGES;
+  const cli = npmReleases(name, sources.npmMetadata(name));
+  const plugin = npmReleases(pluginName, sources.npmMetadata(pluginName));
+  if (cli.latest !== plugin.latest)
+    throw new Error(
+      `npm's latest ${name} is ${cli.latest} and ${pluginName} ${plugin.latest}, which OpenCode publishes together; nothing written.`,
+    );
+  const to = opencodeReleases(cli.versions, plugin.versions)
+    .filter(({ at }) => Date.parse(at) <= cutoff)
+    .sort((a, b) => compareReleases(b.version, a.version))[0]?.version;
+  if (!to) throw new Error('No eligible OpenCode release; nothing written.');
+  const changes = [{ name, from, to }];
   if (to === from) return { changes, writes: {} };
   const nextPackageJson = repinOpencode(packageJson, from, to);
-  const lockText = sources.npmLockfile(nextPackageJson);
+  const lockText = sources.npmLockfile(
+    nextPackageJson,
+    new Date(cutoff).toISOString(),
+  );
   checkOpencodeLock(lockText, to);
   return {
     changes,
@@ -418,10 +443,12 @@ export function main(
   // Every source is asked, and every answer checked, before any file is written.
   const refreshed = refreshes.map((refresh) => refresh(read, sources));
   const lines = refreshed.flatMap(({ changes }) =>
-    changes.map(
-      ({ name, from, to }) =>
-        `${name}: ${from === to ? `${to}, already the latest` : `${from} to ${to}`}`,
-    ),
+    changes.map(({ name, from, to }) => {
+      if (from !== to) return `${name}: ${from} to ${to}`;
+      const qualifier =
+        name === OPENCODE_PACKAGES[0] ? ' eligible release' : '';
+      return `${name}: ${to}, already the latest${qualifier}`;
+    }),
   );
   const writes = refreshed
     .flatMap(({ writes }) => Object.entries(writes) as [PinFile, string][])

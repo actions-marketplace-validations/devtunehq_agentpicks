@@ -67,6 +67,32 @@ describe('agent pin sets', () => {
         );
   });
 
+  it.each([
+    ['1.19.6', 'opencode-ai', 'opencode', '--dir "$APP"'],
+    ['2.5.1', '@opencode/cli', '@opencode/cli', '--standalone'],
+  ] as const)(
+    'links the recorded OpenCode %s on either sandbox CPU',
+    (version, cli, platform, flag) => {
+      const pins = stored();
+      pins.opencode.version = version;
+      for (const architecture of ['x86_64', 'aarch64'] as const) {
+        const assets = buildSandboxAssets(environment, signals, 'opencode', {
+          pins,
+          architecture,
+        });
+        const binary = architecture === 'x86_64' ? 'x64-baseline' : 'arm64';
+        const file = (path: string) =>
+          assets.find((asset) => asset.path.endsWith(path))!.content;
+        expect(file('install-opencode.sh')).toContain(
+          `node_modules/${platform}-linux-${binary}/bin/opencode $S/opencode-tools/node_modules/${cli}/bin/opencode.exe`,
+        );
+        expect(file('run-agent.sh')).toContain(
+          `opencode run ${flag} --format json`,
+        );
+      }
+    },
+  );
+
   it("installs the builds and locks a set names, not this code's", () => {
     const next = {
       ...stored(),
@@ -104,7 +130,7 @@ describe('agent pin sets', () => {
       MUSE_CODE_LOCK.url,
     );
     expect(file('opencode', 'install-opencode.sh')).toContain(
-      'test "$(opencode --version)" = "9.9.9"',
+      'test "$(opencode --version)" = "opencode v9.9.9"',
     );
     expect(file('opencode', 'agent-tools.tsv')).toBe(
       `644\tpackage.json\t${Buffer.from('{"next":true}').toString('base64')}\n`,
